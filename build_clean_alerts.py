@@ -156,19 +156,33 @@ class _RoadsenSnapper:
 
     def __init__(self, roadsen_tsv: Path | None):
         self.grid = _SpatialGrid(cell_deg=0.004)
+        self.junc_grid = _SpatialGrid(cell_deg=0.002)
         self.enabled = False
+        self.has_juncs = False
         if not roadsen_tsv or not roadsen_tsv.exists():
             return
         cnt = 0
+        ep_deg: Counter[tuple[float, float]] = Counter()
         for rp in vmd.iter_decoded_roadsen_tsv(roadsen_tsv):
+            ep_deg[(round(rp.coords[0][0], 5), round(rp.coords[0][1], 5))] += 1
+            ep_deg[(round(rp.coords[-1][0], 5), round(rp.coords[-1][1], 5))] += 1
             for k in range(len(rp.coords) - 1):
                 la1, lo1 = rp.coords[k]
                 la2, lo2 = rp.coords[k + 1]
                 self.grid.add((la1 + la2) * 0.5, (lo1 + lo2) * 0.5, (la1, lo1, la2, lo2, rp.speed_fwd, rp.speed_bwd))
                 cnt += 1
+        for (jla, jlo), deg in ep_deg.items():
+            if deg >= 3:
+                self.junc_grid.add(jla, jlo, deg)
         self.enabled = cnt > 0
+        self.has_juncs = bool(self.junc_grid.buckets)
 
-    def snap(self, lat: float, lon: float, raw_hd: int | None, max_m: float = 30.0):
+    def has_junction_near(self, lat: float, lon: float, radius_m: float = 90.0) -> bool:
+        if not self.has_juncs:
+            return True
+        return bool(self.junc_grid.query(lat, lon, radius_m))
+
+    def snap(self, lat: float, lon: float, raw_hd: int | None, max_m: float = 35.0):
         if not self.enabled:
             return None, None, False
         cands = self.grid.query(lat, lon, max_m=max_m + 30.0)
@@ -176,16 +190,22 @@ class _RoadsenSnapper:
         best_score = 1e9
         best_any = None
         best_any_d = 1e9
-        has_close_match = False
+        geom_hits = []
         for _, (la1, lo1, la2, lo2, sa, sb) in cands:
             d, seg_hd = _pt_seg_dist_and_hd(lat, lon, la1, lo1, la2, lo2)
             if d > max_m:
                 continue
+            geom_hits.append((d, seg_hd, sa, sb))
             if d < best_any_d:
                 best_any_d = d
                 best_any = (seg_hd, sa, sb, d)
-            if raw_hd is None or raw_hd == DIR_OMNI:
-                continue
+
+        if raw_hd is None or raw_hd == DIR_OMNI:
+            return None, best_any, False
+
+        close_limit = min(max_m, best_any_d + 8.0, 18.0)
+        has_close_match = False
+        for d, seg_hd, sa, sb in geom_hits:
             valid_dirs = []
             if sa > 0:
                 valid_dirs.append((seg_hd, sa))
@@ -200,7 +220,7 @@ class _RoadsenSnapper:
                 if score < best_score:
                     best_score = score
                     best = (vhd, vspd, df, d)
-                if df <= 35.0 and d <= max_m:
+                if df <= 35.0 and d <= close_limit:
                     has_close_match = True
         return best, best_any, has_close_match
 
@@ -244,11 +264,15 @@ def _load_danger_refs(
     osm_danger_refs_path: Path | None,
     tiles_bin_path: Path | None,
 ):
-    """Nạp index không gian cho đường sắt (railway) và cầu (bridge) từ OSM PBF / JSON / tiles.bin."""
+    """Nạp index không gian OSM cho đường sắt, cầu, cao tốc và đèn đi bộ."""
     rail_grid = _SpatialGrid(cell_deg=0.004)
     bridge_grid = _SpatialGrid(cell_deg=0.004)
+    motorway_grid = _SpatialGrid(cell_deg=0.004)
+    ped_sig_grid = _SpatialGrid(cell_deg=0.002)
     has_rail = False
     has_bridge = False
+    has_motorway = False
+    has_ped_sigs = False
 
     def _add_poly_to_grid(grid: _SpatialGrid, pts: list):
         for k in range(len(pts) - 1):
@@ -272,8 +296,15 @@ def _load_danger_refs(
             if len(poly) >= 2:
                 _add_poly_to_grid(bridge_grid, poly)
                 has_bridge = True
+        for poly in data.get("motorway_ways", []):
+            if len(poly) >= 2:
+                _add_poly_to_grid(motorway_grid, poly)
+                has_motorway = True
+        for la, lo in data.get("ped_signal_coords", []):
+            ped_sig_grid.add(float(la), float(lo), True)
+            has_ped_sigs = True
 
-    if osm_pbf_path is not None and osm_pbf_path.exists() and (not has_rail or not has_bridge):
+    if osm_pbf_path is not None and osm_pbf_path.exists() and (not has_rail or not has_bridge or not has_motorway):
         import osmium
 
         class DangerHandler(osmium.SimpleHandler):
@@ -283,6 +314,11 @@ def _load_danger_refs(
                 if n.tags.get("railway") in ("level_crossing", "crossing"):
                     la, lo = n.location.lat, n.location.lon
                     rail_grid.add(la, lo, (la, lo, la, lo))
+                if n.tags.get("highway") == "traffic_signals":
+                    cr = n.tags.get("crossing")
+                    ts = n.tags.get("traffic_signals")
+                    if cr in ("traffic_signals", "zebra", "marked") or ts == "pedestrian_crossing":
+                        ped_sig_grid.add(n.location.lat, n.location.lon, True)
 
             def way(self, w):
                 if len(w.tags) == 0 or len(w.nodes) < 2:
@@ -292,7 +328,8 @@ def _load_danger_refs(
                 hw = w.tags.get("highway")
                 is_rail = rw in ("rail", "narrow_gauge", "light_rail", "tram", "subway")
                 is_br = bool(hw and br and br.lower() not in ("no", "false", "0"))
-                if not (is_rail or is_br):
+                is_mw = hw in ("motorway", "motorway_link")
+                if not (is_rail or is_br or is_mw):
                     return
                 pts = [(nd.location.lat, nd.location.lon) for nd in w.nodes if nd.location.valid()]
                 if len(pts) < 2:
@@ -301,38 +338,64 @@ def _load_danger_refs(
                     _add_poly_to_grid(rail_grid, pts)
                 if is_br:
                     _add_poly_to_grid(bridge_grid, pts)
+                if is_mw:
+                    _add_poly_to_grid(motorway_grid, pts)
 
         DangerHandler().apply_file(str(osm_pbf_path), locations=True)
         has_rail = bool(rail_grid.buckets)
         has_bridge = bool(bridge_grid.buckets)
+        has_motorway = bool(motorway_grid.buckets)
+        has_ped_sigs = bool(ped_sig_grid.buckets)
 
-    if not has_bridge and tiles_bin_path is not None and tiles_bin_path.exists():
+    if (not has_bridge or not has_motorway) and tiles_bin_path is not None and tiles_bin_path.exists():
         raw_t = tiles_bin_path.read_bytes()
         sz = struct.calcsize(TILE_SEGMENT_FMT)
         for off in range(0, len(raw_t) - (len(raw_t) % sz), sz):
-            _, s_la, s_lo, e_la, e_lo, _, _, _, _, _, flg = struct.unpack_from(TILE_SEGMENT_FMT, raw_t, off)
+            _, s_la, s_lo, e_la, e_lo, _, rcls, _, _, _, flg = struct.unpack_from(TILE_SEGMENT_FMT, raw_t, off)
             if flg & FLAG_BRIDGE:
                 la1, lo1 = s_la * 1e-7, s_lo * 1e-7
                 la2, lo2 = e_la * 1e-7, e_lo * 1e-7
                 bridge_grid.add((la1 + la2) * 0.5, (lo1 + lo2) * 0.5, (la1, lo1, la2, lo2))
                 has_bridge = True
+            if rcls == 0:
+                la1, lo1 = s_la * 1e-7, s_lo * 1e-7
+                la2, lo2 = e_la * 1e-7, e_lo * 1e-7
+                motorway_grid.add((la1 + la2) * 0.5, (lo1 + lo2) * 0.5, (la1, lo1, la2, lo2))
+                has_motorway = True
 
-    def matches_danger(lat: float, lon: float, radius_m: float = RADIUS_DANGER_MATCH_M) -> bool:
-        for grid in (rail_grid, bridge_grid):
-            if not grid.buckets:
-                continue
-            for _, seg in grid.query(lat, lon, max_m=radius_m + 150.0):
-                la1, lo1, la2, lo2 = seg
-                if la1 == la2 and lo1 == lo2:
-                    if haversine(lat, lon, la1, lo1) <= radius_m:
-                        return True
-                else:
-                    d, _ = _pt_seg_dist_and_hd(lat, lon, la1, lo1, la2, lo2)
-                    if d <= radius_m:
-                        return True
+    def _matches_seg(grid: _SpatialGrid, lat: float, lon: float, radius_m: float) -> bool:
+        if not grid.buckets:
+            return False
+        for _, seg in grid.query(lat, lon, max_m=radius_m + 150.0):
+            la1, lo1, la2, lo2 = seg
+            if la1 == la2 and lo1 == lo2:
+                if haversine(lat, lon, la1, lo1) <= radius_m:
+                    return True
+            else:
+                d, _ = _pt_seg_dist_and_hd(lat, lon, la1, lo1, la2, lo2)
+                if d <= radius_m:
+                    return True
         return False
 
-    return (has_rail or has_bridge), matches_danger
+    def matches_danger(lat: float, lon: float, radius_m: float = RADIUS_DANGER_MATCH_M) -> bool:
+        return _matches_seg(rail_grid, lat, lon, radius_m) or _matches_seg(bridge_grid, lat, lon, radius_m)
+
+    def matches_motorway(lat: float, lon: float, radius_m: float = 15.0) -> bool:
+        return _matches_seg(motorway_grid, lat, lon, radius_m)
+
+    def matches_bridge(lat: float, lon: float, radius_m: float = 15.0) -> bool:
+        return _matches_seg(bridge_grid, lat, lon, radius_m)
+
+    def is_ped_signal(lat: float, lon: float, radius_m: float = 25.0) -> bool:
+        return bool(has_ped_sigs and ped_sig_grid.query(lat, lon, radius_m))
+
+    return {
+        "has_danger": (has_rail or has_bridge),
+        "matches_danger": matches_danger,
+        "matches_motorway": matches_motorway,
+        "matches_bridge": matches_bridge,
+        "is_ped_signal": is_ped_signal,
+    }
 
 
 def build_clean_alerts(
@@ -515,58 +578,113 @@ def build_clean_alerts(
                         elif stype == 5:
                             osm_tolls.append((la_e7 / 1e7, lo_e7 / 1e7))
 
-        # 4. Trộn đèn tín hiệu WYN + OSM (khử hd=15 -> 0xFFFF; OSM ngoài 20m giữ đường đôi)
-        print("[3/5] Hợp nhất đèn tín hiệu giao thông & 5 tầng camera...")
-        final_signs: list[dict] = []
-        light_grid = _SpatialGrid(cell_deg=0.001)
-        wyn_light_count = 0
+        # 4. Chuẩn bị index VietMap + đối chiếu chéo để lọc đèn ảo trước khi hợp nhất đèn & camera
+        print("[3/5] Hợp nhất 5 tầng camera & làm sạch đèn tín hiệu (ưu tiên camera VietMap)...")
+        refs_ctx = _load_danger_refs(osm_pbf_path, osm_danger_refs_path, tiles_bin_path)
+        has_danger_refs = refs_ctx["has_danger"]
+        matches_danger = refs_ctx["matches_danger"]
+        matches_motorway = refs_ctx["matches_motorway"]
+        matches_bridge = refs_ctx["matches_bridge"]
+        is_ped_signal = refs_ctx["is_ped_signal"]
+
+        osm_sig_grid = _SpatialGrid(cell_deg=0.002)
+        for la, lo, _ in osm_lights:
+            osm_sig_grid.add(la, lo, True)
+
+        vm_type11 = [p for p in vm_points if p.type == 11]
+        vm_type4 = [p for p in vm_points if p.type == 4]
+
+        vm11_grid = _SpatialGrid(cell_deg=0.001)
+        for p in vm_type11:
+            vm11_grid.add(p.lat, p.lon, p)
+
+        vm4_grid = _SpatialGrid(cell_deg=0.001)
+        for p in vm_type4:
+            vm4_grid.add(p.lat, p.lon, p)
+
+        wcam_grid = _SpatialGrid(cell_deg=0.001)
+        for wc in wyn_cameras:
+            wcam_grid.add(wc["lat"], wc["lon"], wc)
+
+        excam_grid = _SpatialGrid(cell_deg=0.001)
+        for ec in ex_cams:
+            excam_grid.add(ec["lat"], ec["lon"], ec)
+
+        # Gộp đèn thô (khử hd=15 -> 0xFFFF; OSM ngoài 20m giữ đường đôi), rồi lọc bỏ đèn ảo/nhiễu
+        raw_lights: list[dict] = []
+        raw_light_grid = _SpatialGrid(cell_deg=0.001)
         for wl in wyn_raw_lights:
             la, lo, hd = wl["lat"], wl["lon"], wl["heading"]
-            if light_grid.query(la, lo, 25.0):
+            if raw_light_grid.query(la, lo, 25.0):
                 continue
             fixed_hd = DIR_OMNI if (hd == 15 or hd < 0 or hd >= 360) else hd
             rec = {
-                "lat": la,
-                "lon": lo,
-                "heading": fixed_hd,
-                "sign_type": 6,
-                "sub_type": 0,
-                "speed": 0,
-                "flags": 0,
-                "source_code": 2,
-                "source_name": "WYN",
-                "desc": "Đèn tín hiệu giao thông",
+                "lat": la, "lon": lo, "heading": fixed_hd,
+                "sign_type": 6, "sub_type": 0, "speed": 0, "flags": 0,
+                "source_code": 2, "source_name": "WYN", "desc": "Đèn tín hiệu giao thông",
                 "is_wyn": True,
             }
-            light_grid.add(la, lo, rec)
-            final_signs.append(rec)
-            wyn_light_count += 1
+            raw_light_grid.add(la, lo, rec)
+            raw_lights.append(rec)
 
-        osm_lights_added_count = 0
         for la, lo, hd in osm_lights:
             fixed_hd = hd if 0 <= hd < 360 else DIR_OMNI
-            dups = light_grid.query(la, lo, 20.0)
+            dups = raw_light_grid.query(la, lo, 20.0)
             if any(
                 l["is_wyn"] or (fixed_hd == DIR_OMNI or l["heading"] == DIR_OMNI or heading_diff(fixed_hd, l["heading"]) <= 45)
                 for _, l in dups
             ):
                 continue
             rec = {
-                "lat": la,
-                "lon": lo,
-                "heading": fixed_hd,
-                "sign_type": 6,
-                "sub_type": 0,
-                "speed": 0,
-                "flags": 0,
-                "source_code": 3,
-                "source_name": "OSM",
-                "desc": "Đèn tín hiệu giao thông",
+                "lat": la, "lon": lo, "heading": fixed_hd,
+                "sign_type": 6, "sub_type": 0, "speed": 0, "flags": 0,
+                "source_code": 3, "source_name": "OSM", "desc": "Đèn tín hiệu giao thông",
                 "is_wyn": False,
             }
-            light_grid.add(la, lo, rec)
-            final_signs.append(rec)
-            osm_lights_added_count += 1
+            raw_light_grid.add(la, lo, rec)
+            raw_lights.append(rec)
+
+        final_signs: list[dict] = []
+        light_grid = _SpatialGrid(cell_deg=0.001)
+        light_filter_stats = Counter()
+        wyn_light_count = 0
+        osm_lights_added_count = 0
+
+        for lrec in raw_lights:
+            la, lo = lrec["lat"], lrec["lon"]
+            has_vm11_45 = bool(vm11_grid.query(la, lo, 45.0))
+            has_speed_cam_45 = any(wc["speed"] > 0 for _, wc in wcam_grid.query(la, lo, 45.0)) or any(
+                ec["speed"] > 0 for _, ec in excam_grid.query(la, lo, 45.0)
+            )
+            has_any_cam_45 = has_vm11_45 or bool(wcam_grid.query(la, lo, 45.0)) or bool(excam_grid.query(la, lo, 45.0))
+
+            # L1: Loại đèn ảo nằm trực tiếp trên cao tốc (motorway) hoặc cầu vượt (bridge)
+            if matches_motorway(la, lo, 15.0):
+                light_filter_stats["dropped_motorway"] += 1
+                continue
+            if matches_bridge(la, lo, 15.0) and (has_any_cam_45 or not snapper.has_junction_near(la, lo, 60.0)):
+                light_filter_stats["dropped_bridge"] += 1
+                continue
+            # L2: Loại WYN light cũ không còn khớp OSM traffic_signals <= 50m (khi có dữ liệu OSM thật)
+            if lrec["is_wyn"] and len(osm_lights) >= 100 and not osm_sig_grid.query(la, lo, 50.0):
+                light_filter_stats["dropped_stale_wyn_not_in_osm"] += 1
+                continue
+            # L3a: Lấy theo VietMap — nếu chỉ OSM tự chấm đèn tại vị trí VM Type 11 hoặc camera tốc độ (mà WYN không chấm đèn) -> bỏ đèn OSM
+            if not lrec["is_wyn"] and (has_vm11_45 or has_speed_cam_45):
+                light_filter_stats["dropped_osm_near_vm11_or_speedcam"] += 1
+                continue
+            # L3b: Không nằm gần ngã giao roadsen <= 90m mà lại trùng camera (giữa đoạn) hoặc là đèn đi bộ thuần
+            if snapper.has_juncs and not snapper.has_junction_near(la, lo, 90.0):
+                if has_any_cam_45 or is_ped_signal(la, lo, 25.0):
+                    light_filter_stats["dropped_no_junc_cam_or_ped"] += 1
+                    continue
+
+            light_grid.add(la, lo, lrec)
+            final_signs.append(lrec)
+            if lrec["is_wyn"]:
+                wyn_light_count += 1
+            else:
+                osm_lights_added_count += 1
 
         # Bổ sung custom_signs
         for cs in curated_signs:
@@ -582,22 +700,6 @@ def build_clean_alerts(
                 "source_name": "CURATED",
                 "desc": f"Biển hiệu chỉnh ({cs['sign_type']})",
             })
-
-        # Tiền chỉ mục VietMap theo type + các grid đối chiếu chéo
-        vm_type11 = [p for p in vm_points if p.type == 11]
-        vm_type4 = [p for p in vm_points if p.type == 4]
-
-        vm4_grid = _SpatialGrid(cell_deg=0.001)
-        for p in vm_type4:
-            vm4_grid.add(p.lat, p.lon, p)
-
-        wcam_grid = _SpatialGrid(cell_deg=0.001)
-        for wc in wyn_cameras:
-            wcam_grid.add(wc["lat"], wc["lon"], wc)
-
-        excam_grid = _SpatialGrid(cell_deg=0.001)
-        for ec in ex_cams:
-            excam_grid.add(ec["lat"], ec["lon"], ec)
 
         # Hợp nhất Camera 6 tầng
         final_cameras: list[dict] = []
@@ -807,7 +909,6 @@ def build_clean_alerts(
 
         # 5. Xử lý Biển báo (signs.bin)
         print("[4/5] Đang phân loại và đóng gói biển báo chuẩn Map Việt...")
-        has_danger_refs, matches_danger = _load_danger_refs(osm_pbf_path, osm_danger_refs_path, tiles_bin_path)
         if has_danger_refs:
             print("      + Đã bật bộ lọc đường sắt/cầu OSM cho VM Type 7 & Type 10")
 
@@ -1004,6 +1105,7 @@ def build_clean_alerts(
             "total_cameras": len(final_cameras),
             "total_signs": len(final_signs),
             "camera_fusion": dict(cam_stats),
+            "light_cleanup": dict(light_filter_stats),
             "counts_by_source_and_type": {
                 "VietMap": {
                     "camera_total": vm_cam_total,

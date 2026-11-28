@@ -352,5 +352,129 @@ class TestBuildCleanAlertsRules(unittest.TestCase):
             self.assertEqual(stats["counts_by_source_and_type"]["VietMap"]["danger_rail_bridge"], 2)
 
 
+    def test_light_cleanup_drops_motorway_bridge_osm_only_and_midblock_lights(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            roadsen_tsv = tmp / "roadsen.tsv"
+            danger_refs = tmp / "osm_danger_refs.json"
+            # Tạo 1 ngã tư thật tại (21.03000, 105.85000) gồm 3 nhánh roadsen gặp nhau ở cùng tọa độ
+            # và 1 đoạn đường thẳng dài > 300m không có ngã tư tại (21.01000, 105.85000)
+            roadsen_rows = [
+                # Nhánh 1, 2, 3 giao tại (21.03000, 105.85000) -> deg = 3
+                "1\t0\tPho A\t0\t0\t50\t50\t105.85000\t21.02800\t105.85000\t21.03000",
+                "2\t0\tPho A\t0\t0\t50\t50\t105.85000\t21.03000\t105.85000\t21.03200",
+                "3\t0\tPho B\t0\t0\t50\t50\t105.85000\t21.03000\t105.85200\t21.03000",
+                # Đoạn giữa đường (midblock) không có ngã tư gần (21.01000, 105.85000)
+                "4\t0\tQL1\t0\t0\t60\t60\t105.85000\t21.00500\t105.85000\t21.01500",
+            ]
+            roadsen_tsv.write_text("\n".join(roadsen_rows) + "\n", encoding="utf-8")
+
+            danger_refs.write_text(json.dumps({
+                "rail_nodes": [],
+                "rail_ways": [],
+                "bridge_ways": [[[21.02000, 105.84000], [21.02000, 105.84200]]],
+                "motorway_ways": [[[21.02500, 105.84000], [21.02500, 105.84200]]],
+                "ped_signal_coords": [[21.01200, 105.85000]],
+            }), encoding="utf-8")
+
+            wyn_csv = tmp / "wyn.csv"
+            secrect_bin = tmp / "secrect.bin"
+            osm_gt = tmp / "osm_gt.json"
+            empty_curated = tmp / "curated_empty"
+            empty_curated.mkdir(parents=True, exist_ok=True)
+            out_dir = tmp / "out"
+
+            # Gồm 6 vị trí đèn:
+            # 1) (21.02500, 105.84100): WYN + OSM trên cao tốc -> bỏ (L1 motorway)
+            # 2) (21.02000, 105.84100): WYN + OSM trên cầu -> bỏ (L1 bridge)
+            # 3) (21.01000, 105.85000): WYN + OSM midblock gần WYN cam, không có ngã tư -> bỏ (L3b)
+            # 4) (21.01200, 105.85000): WYN + OSM đèn đi bộ midblock không có ngã tư -> bỏ (L3b ped)
+            # 5) (21.03100, 105.85000): Chỉ có OSM (không WYN), cách VM Type 11 ~10m -> bỏ (L3a)
+            # 6) (21.03000, 105.85000): WYN + OSM đúng ngã tư roadsen, không gần VM11 -> GIỮ
+            _write_wyn_csv(wyn_csv, [
+                {"lat": "21.02500", "lon": "105.84100", "kind": "light", "sign_type": "6", "speed_kmh": "0", "heading": "15"},
+                {"lat": "21.02000", "lon": "105.84100", "kind": "light", "sign_type": "6", "speed_kmh": "0", "heading": "15"},
+                {"lat": "21.01000", "lon": "105.85000", "kind": "light", "sign_type": "6", "speed_kmh": "0", "heading": "15"},
+                {"lat": "21.01005", "lon": "105.85000", "kind": "camera", "sign_type": "0", "speed_kmh": "60", "heading": "0"},
+                {"lat": "21.01200", "lon": "105.85000", "kind": "light", "sign_type": "6", "speed_kmh": "0", "heading": "15"},
+                {"lat": "21.03000", "lon": "105.85000", "kind": "light", "sign_type": "6", "speed_kmh": "0", "heading": "15"},
+            ])
+            _write_secrect_bin(secrect_bin, [
+                "105.85000,21.03105,11,0,0,0",  # VM Type 11 cách đèn OSM #5 chỉ ~5.5m
+            ])
+            _write_osm_gt(osm_gt, [
+                [21.02500, 105.84100],
+                [21.02000, 105.84100],
+                [21.01000, 105.85000],
+                [21.01200, 105.85000],
+                [21.03100, 105.85000],
+                [21.03000, 105.85000],
+            ])
+
+            build_clean_alerts(
+                wyn_csv=wyn_csv,
+                secrect_bin=secrect_bin,
+                output_dir=out_dir,
+                version_str="2026.11.28.0001",
+                alerts_only=True,
+                curated_dir=empty_curated,
+                osm_gt_path=osm_gt,
+                sign_output=False,
+                roadsen_tsv_path=roadsen_tsv,
+                osm_danger_refs_path=danger_refs,
+            )
+            stats = json.loads((out_dir / "stats.json").read_text(encoding="utf-8"))
+            signs = _read_signs(out_dir / "signs.bin")
+            lights = [s for s in signs if s["sign_type"] == 6]
+            self.assertEqual(len(lights), 1)
+            self.assertAlmostEqual(lights[0]["lat"], 21.03000, places=4)
+            self.assertEqual(stats["light_cleanup"]["dropped_motorway"], 1)
+            self.assertEqual(stats["light_cleanup"]["dropped_bridge"], 1)
+            self.assertEqual(stats["light_cleanup"]["dropped_no_junc_cam_or_ped"], 2)
+            self.assertEqual(stats["light_cleanup"]["dropped_osm_near_vm11_or_speedcam"], 1)
+
+    def test_roadsen_snapper_ignores_distant_cross_street_and_snaps_main_road(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            roadsen_tsv = tmp / "roadsen.tsv"
+            # Đường chính chạy Bắc-Nam (heading 0) đi qua (21.04000, 105.86000)
+            # Đường cắt ngang Đông-Tây (heading 90) cách camera ~27m về phía Bắc
+            roadsen_rows = [
+                "10\t0\tCao toc\t0\t0\t100\t100\t105.86000\t21.03800\t105.86000\t21.04200",
+                "11\t0\tDuong ngang\t0\t0\t50\t50\t105.85900\t21.04024\t105.86100\t21.04024",
+            ]
+            roadsen_tsv.write_text("\n".join(roadsen_rows) + "\n", encoding="utf-8")
+
+            wyn_csv = tmp / "wyn.csv"
+            secrect_bin = tmp / "secrect.bin"
+            osm_gt = tmp / "osm_gt.json"
+            empty_curated = tmp / "curated_empty"
+            empty_curated.mkdir(parents=True, exist_ok=True)
+            out_dir = tmp / "out"
+
+            # Camera WYN lệch 4m khỏi đường chính, hướng nhiễu 65° (lệch >60° so với 0°, gần 90° đường ngang 27m)
+            _write_wyn_csv(wyn_csv, [
+                {"lat": "21.04000", "lon": "105.86004", "kind": "camera", "sign_type": "0", "speed_kmh": "100", "heading": "65"},
+            ])
+            _write_secrect_bin(secrect_bin, [])
+            _write_osm_gt(osm_gt, [])
+
+            build_clean_alerts(
+                wyn_csv=wyn_csv,
+                secrect_bin=secrect_bin,
+                output_dir=out_dir,
+                version_str="2026.11.28.0002",
+                alerts_only=True,
+                curated_dir=empty_curated,
+                osm_gt_path=osm_gt,
+                sign_output=False,
+                roadsen_tsv_path=roadsen_tsv,
+            )
+            cams = _read_cameras(out_dir / "cameras.bin")
+            self.assertEqual(len(cams), 1)
+            # Phải bắt theo đường chính Bắc-Nam (heading 0), không bị đường ngang 27m làm giữ góc 65°
+            self.assertEqual(cams[0]["heading"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

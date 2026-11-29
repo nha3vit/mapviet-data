@@ -92,7 +92,6 @@ jobs:
           python build_clean_alerts.py \
             --vietmap sources/vietmap/secrect.bin \
             --vietmap-manifest sources/vietmap/vietmap_manifest.json \
-            --wyn sources/wyn/wyn_points.csv \
             --existing-cameras sources/curated/existing_cameras.csv \
             --out alerts_out \
             --version "$MAPVIET_ALERTS_VERSION" \
@@ -134,12 +133,12 @@ jobs:
           print(f"MapViet Clean Nationwide Alert Pack (v{s.get('version', '')})")
           print(f"version: {s.get('version', '')}")
           print(f"vietmap_version: {s.get('vietmap_version', '')}")
-          print(f"total_points: {s.get('total_points', 0)} (WYN {wyn_cnt.get('camera', 0) + wyn_cnt.get('traffic_light', 0) + wyn_cnt.get('toll', 0):,} + OSM {osm_cnt.get('traffic_light', 0) + osm_cnt.get('toll', 0) + osm_cnt.get('camera', 0):,} + Curated {cur_cnt.get('camera', 0) + cur_cnt.get('sign', 0):,} + VietMap {vm_cnt.get('camera_total', 0) + vm_cnt.get('speed', 0) + vm_cnt.get('kdc_enter', 0) + vm_cnt.get('kdc_exit', 0) + vm_cnt.get('no_overtake_start', 0) + vm_cnt.get('no_overtake_end', 0) + vm_cnt.get('toll', 0) + vm_cnt.get('tunnel', 0) + vm_cnt.get('danger_rail_bridge', 0):,})")
-          print(f"cameras: {s.get('cameras_count', 0)} (WYN {wyn_cnt.get('camera', 0):,} [st2_verified {wyn_cnt.get('camera_st2_verified', 0):,}] + Existing/Curated {cur_cnt.get('camera', 0):,} + VietMap {vm_cnt.get('camera_total', 0):,})")
-          print(f"signs: {s.get('signs_count', 0)} (tốc độ 30..120 {vm_cnt.get('speed', 0):,}, đèn WYN+OSM {wyn_cnt.get('traffic_light', 0) + osm_cnt.get('traffic_light', 0):,}, đường sắt/cầu {vm_cnt.get('danger_rail_bridge', 0):,})")
-          print("\n• Hợp nhất 5 nguồn chuẩn xác: VietMap (edogen + roadsen) + WYN + existing_cameras.csv + OSM.")
-          print("• Bảo toàn 100% camera/biển báo VietMap (gồm 40 & 45 km/h), lọc riêng VM Type 7 & Type 10 giao cắt đường sắt/cầu OSM.")
-          print("• Tự động nắn hướng camera lệch từ roadsen (bảo vệ đường đôi), khử góc lỗi đèn WYN (hd=15) & giữ đèn đối diện >20m.")
+          print(f"total_points: {s.get('total_points', 0)} (OSM {osm_cnt.get('traffic_light', 0) + osm_cnt.get('toll', 0) + osm_cnt.get('camera', 0):,} + Curated {cur_cnt.get('camera', 0) + cur_cnt.get('sign', 0):,} + VietMap {vm_cnt.get('camera_total', 0) + vm_cnt.get('speed', 0) + vm_cnt.get('kdc_enter', 0) + vm_cnt.get('kdc_exit', 0) + vm_cnt.get('no_overtake_start', 0) + vm_cnt.get('no_overtake_end', 0) + vm_cnt.get('toll', 0) + vm_cnt.get('tunnel', 0) + vm_cnt.get('danger_rail_bridge', 0):,})")
+          print(f"cameras: {s.get('cameras_count', 0)} (VietMap {vm_cnt.get('camera_total', 0):,} [T11={vm_cnt.get('camera_type11', 0):,}, T4={vm_cnt.get('type4_speed_cam', 0) + vm_cnt.get('type4_redlight_cam', 0) + vm_cnt.get('type4_surveillance_cam', 0):,}] + Existing/Curated {cur_cnt.get('camera', 0):,} + OSM {osm_cnt.get('camera', 0):,})")
+          print(f"signs: {s.get('signs_count', 0)} (tốc độ 30..120 {vm_cnt.get('speed', 0):,}, đèn OSM ngoài vùng camera {osm_cnt.get('traffic_light', 0):,}, đường sắt/cầu {vm_cnt.get('danger_rail_bridge', 0):,})")
+          print("\n• Hợp nhất chuẩn sạch: VietMap secrect.bin (Type 4 + Type 11 + roadsen) + Curated/existing_cameras.csv + OSM (bỏ wyn_points.csv cũ).")
+          print("• Bảo toàn 100% camera/biển báo VietMap (gồm Type 4, Type 11 & 40/45 km/h), khử mọi đèn OSM trùng <= 60m quanh camera VietMap.")
+          print("• Tự động nắn hướng camera lệch từ roadsen (bảo vệ đường đôi) và lọc riêng VM Type 7 & Type 10 giao cắt đường sắt/cầu OSM.")
           print("• Đã ký số xác thực ECDSA P-256 bằng khoá MapViet.")
           print(f"content_sha256: {s['content_sha256']}")
           EOF

@@ -15,10 +15,12 @@ if str(_PARENT_DIR) not in sys.path:
 
 try:
     from tools import alerts
+    from tools import validate_alerts
     from tools import vietmap_decode as vmd
     from tools.build_clean_alerts import CAMERA_FMT, SIGN_HEADER_FMT, SIGN_POINT_FMT, build_clean_alerts
 except ImportError:
     import alerts
+    import validate_alerts
     import vietmap_decode as vmd
     from build_clean_alerts import CAMERA_FMT, SIGN_HEADER_FMT, SIGN_POINT_FMT, build_clean_alerts
 
@@ -88,15 +90,16 @@ def _read_signs(signs_path: Path) -> list[dict]:
 
 
 class TestBuildCleanAlertsRules(unittest.TestCase):
-    def _run_build(self, tmp: Path, wyn_rows, vm_records, osm_signals=None):
-        wyn_csv = tmp / "wyn.csv"
+    def _run_build(self, tmp: Path, wyn_rows, vm_records, osm_signals=None, pass_none_wyn: bool = False):
+        wyn_csv = None if pass_none_wyn else (tmp / "wyn.csv")
         secrect_bin = tmp / "secrect.bin"
         osm_gt = tmp / "osm_gt.json"
         empty_curated = tmp / "curated_empty"
         empty_curated.mkdir(parents=True, exist_ok=True)
         out_dir = tmp / "out"
 
-        _write_wyn_csv(wyn_csv, wyn_rows)
+        if wyn_csv is not None:
+            _write_wyn_csv(wyn_csv, wyn_rows)
         _write_secrect_bin(secrect_bin, vm_records)
         _write_osm_gt(osm_gt, osm_signals or [])
 
@@ -104,7 +107,7 @@ class TestBuildCleanAlertsRules(unittest.TestCase):
             wyn_csv=wyn_csv,
             secrect_bin=secrect_bin,
             output_dir=out_dir,
-            version_str="2026.11.25.0001",
+            version_str="2026.11.29.0001",
             alerts_only=True,
             curated_dir=empty_curated,
             osm_gt_path=osm_gt,
@@ -115,59 +118,64 @@ class TestBuildCleanAlertsRules(unittest.TestCase):
         signs = _read_signs(out_dir / "signs.bin")
         return cams, signs, stats
 
-    def test_type4_near_osm_signal_without_wyn_not_converted_to_camera(self):
+    def test_type4_without_wyn_promoted_to_camera_and_drops_osm_signal_within_60m(self):
         with tempfile.TemporaryDirectory() as td:
             cams, signs, stats = self._run_build(
                 Path(td),
                 wyn_rows=[],
+                pass_none_wyn=True,
                 vm_records=[
-                    "105.854200,21.028550,4,0,0,90",  # ~5.5m from OSM signal, NO WYN cam
-                    "105.854200,21.035000,4,0,0,180", # isolated Type 4
+                    "105.854200,21.028550,4,0,0,90",   # ~5.5m từ đèn OSM -> thành camera & loại đèn OSM
+                    "105.854200,21.035000,4,0,0,180",  # Type 4 độc lập -> giữ làm camera
                 ],
-                osm_signals=[[21.028500, 105.854200]],
+                osm_signals=[
+                    [21.028500, 105.854200],  # trùng VM Type 4 -> BỎ
+                    [21.080000, 105.880000],  # không có camera VietMap -> GIỮ
+                ],
             )
-            self.assertEqual(cams, [])
-            self.assertEqual(stats["counts_by_source_and_type"]["VietMap"]["type4_redlight_cam"], 0)
-            self.assertEqual(stats["counts_by_source_and_type"]["VietMap"]["camera_total"], 0)
+            self.assertEqual(len(cams), 2)
+            self.assertEqual(stats["counts_by_source_and_type"]["VietMap"]["type4_redlight_cam"], 1)
+            self.assertEqual(stats["counts_by_source_and_type"]["VietMap"]["type4_surveillance_cam"], 1)
+            self.assertEqual(stats["counts_by_source_and_type"]["VietMap"]["camera_total"], 2)
+            self.assertEqual(stats["light_cleanup"]["dropped_vm4_cam_osm_light"], 1)
             self.assertEqual(len(signs), 1)
             self.assertEqual(signs[0]["sign_type"], 6)
+            self.assertAlmostEqual(signs[0]["lat"], 21.080000, places=5)
 
-    def test_type4_rescues_opposite_heading_when_matched_to_wyn_and_respects_type11_priority(self):
+    def test_type4_respects_type11_priority_and_inherits_speed_safely(self):
         with tempfile.TemporaryDirectory() as td:
             cams, _, stats = self._run_build(
                 Path(td),
                 wyn_rows=[
                     # 1. WYN speed camera heading 90
                     {"lat": "21.040000", "lon": "105.840000", "kind": "camera", "sign_type": "4", "speed_kmh": "60", "heading": "90"},
-                    # 2. WYN redlight/surveillance camera heading 10 (WYN 0/15 = DIR_OMNI)
+                    # 2. WYN redlight/surveillance camera heading 10
                     {"lat": "21.045000", "lon": "105.840000", "kind": "camera", "sign_type": "4", "speed_kmh": "-1", "heading": "10"},
                     # 3. WYN camera heading 10 where both Type 4 and Type 11 exist in opposite heading 190
                     {"lat": "21.050000", "lon": "105.840000", "kind": "camera", "sign_type": "4", "speed_kmh": "80", "heading": "10"},
                 ],
                 vm_records=[
-                    # Same heading (~11m <= 30m) -> drop duplicate
+                    # Cùng hướng (~11m <= 30m) với Type 4 ở cluster 1 -> giữ 1 bản ghi Type 4 và bỏ bản WYN trùng
                     "105.840000,21.040100,4,0,0,100",
-                    # Opposite heading (~22m <= 40m) -> rescue with speed 60
+                    # Ngược hướng (~22m <= 40m) -> kế thừa tốc độ 60
                     "105.840000,21.040200,4,0,0,270",
-                    # Opposite heading (~22m <= 40m) near WYN(-1) + OSM signal -> rescue redlight (-1)
+                    # Ngược hướng (~22m <= 40m) cạnh WYN(-1) + đèn OSM -> -1
                     "105.840000,21.045200,4,0,0,190",
-                    # Type 4 appears earlier in file than Type 11 (~3m apart, opposite heading 190)
+                    # Type 4 xuất hiện trước Type 11 nhưng Type 11 ưu tiên hơn
                     "105.840000,21.050150,4,0,0,190",
                     "105.840000,21.050180,11,0,0,190",
                 ],
                 osm_signals=[[21.045050, 105.840000]],
             )
             vm_stat = stats["counts_by_source_and_type"]["VietMap"]
-            self.assertEqual(vm_stat["type4_speed_cam"], 1)
-            self.assertEqual(vm_stat["type4_redlight_cam"], 1)
-            self.assertEqual(vm_stat["camera_total"], 3)
-            # Total cameras = 3 WYN + 2 rescued Type4 + 1 Type11 = 6
-            self.assertEqual(len(cams), 6)
-            rescued_speed = [c for c in cams if abs(c["lat"] - 21.040200) < 1e-5]
-            self.assertEqual(len(rescued_speed), 1)
-            self.assertEqual(rescued_speed[0]["speed"], 60)
-            self.assertEqual(rescued_speed[0]["heading"], 270)
-            # Ensure Type 11 won at 21.050180 and Type 4 at 21.050150 was suppressed
+            self.assertEqual(vm_stat["camera_type11"], 1)
+            self.assertEqual(vm_stat["type4_dropped_dup"], 1)
+            self.assertGreaterEqual(vm_stat["camera_total"], 4)
+            opp_speed = [c for c in cams if abs(c["lat"] - 21.040200) < 1e-5]
+            self.assertEqual(len(opp_speed), 1)
+            self.assertEqual(opp_speed[0]["speed"], 60)
+            self.assertEqual(opp_speed[0]["heading"], 270)
+            # Đảm bảo Type 11 (21.050180) thắng Type 4 (21.050150) khi cùng hướng 190
             cluster_3 = [c for c in cams if 21.0499 < c["lat"] < 21.0505]
             self.assertEqual(len(cluster_3), 2)
             self.assertTrue(any(abs(c["lat"] - 21.050180) < 1e-5 for c in cluster_3))
@@ -180,17 +188,17 @@ class TestBuildCleanAlertsRules(unittest.TestCase):
                     {"lat": "21.060000", "lon": "105.850000", "kind": "camera", "sign_type": "4", "speed_kmh": "80", "heading": "90"},
                 ],
                 vm_records=[
-                    "105.850000,21.060200,11,0,0,110",  # ~22m same heading -> dropped
-                    "105.850000,21.060210,11,0,0,270",  # ~23m opposite heading -> kept
+                    "105.850000,21.060200,11,0,0,110",  # ~22m cùng hướng -> Type 11 vào và kế thừa tốc độ 80
+                    "105.850000,21.060210,11,0,0,270",  # ~23m ngược hướng -> giữ riêng (-1)
                 ],
             )
             self.assertEqual(len(cams), 2)
-            wyn_cam = [c for c in cams if c["speed"] == 80]
-            vm_cam = [c for c in cams if c["speed"] == -1]
-            self.assertEqual(len(wyn_cam), 1)
-            self.assertEqual(len(vm_cam), 1)
-            self.assertEqual(vm_cam[0]["heading"], 270)
-            self.assertEqual(stats["counts_by_source_and_type"]["VietMap"]["camera_total"], 1)
+            spd_cams = [c for c in cams if c["speed"] == 80]
+            opp_cams = [c for c in cams if c["speed"] == -1]
+            self.assertEqual(len(spd_cams), 1)
+            self.assertEqual(len(opp_cams), 1)
+            self.assertEqual(opp_cams[0]["heading"], 270)
+            self.assertEqual(stats["counts_by_source_and_type"]["VietMap"]["camera_total"], 2)
 
     def test_type8_toll_dedup_300m(self):
         with tempfile.TemporaryDirectory() as td:
@@ -262,21 +270,21 @@ class TestBuildCleanAlertsRules(unittest.TestCase):
                     {"lat": "20.858680", "lon": "106.299400", "kind": "camera", "sign_type": "", "speed_kmh": "40", "heading": "188"},
                 ],
                 vm_records=[
-                    # ĐT.391 hướng 170° và 350°: cắt vuông góc (68° / 112°) -> KHÔNG được ghép từ camera CT.04 102°
+                    # ĐT.391 hướng 170° và 350°: cắt vuông góc (68° / 112°) -> KHÔNG được kế thừa tốc độ 120 từ CT.04 102°
                     "106.378202,20.846073,4,0,0,170",
                     "106.378287,20.846081,4,0,0,350",
-                    # CT.04 hướng 86° cắt ngang 188° (102°) -> KHÔNG được ghép
+                    # CT.04 hướng 86° cắt ngang 188° -> giữ camera CT.04 và KHÔNG kế thừa 40 km/h
                     "106.299684,20.858729,4,0,0,86",
-                    # Đối hướng 8° của 188° (180°) -> được cứu hướng nhưng KHÔNG kế thừa <= 40 km/h (phải quy về -1)
+                    # Đối hướng 8° của 188° (180°) -> giữ camera và KHÔNG kế thừa <= 40 km/h (phải quy về -1)
                     "106.299410,20.858700,4,0,0,8",
                 ],
             )
-            # Chỉ giữ 2 camera WYN gốc + 1 điểm cứu hướng 8° với speed=-1
-            self.assertEqual(len(cams), 3)
-            self.assertFalse(any(c["heading"] in (170, 350, 86) for c in cams))
-            rescued_opp = [c for c in cams if c["heading"] == 8]
-            self.assertEqual(len(rescued_opp), 1)
-            self.assertEqual(rescued_opp[0]["speed"], -1)
+            # Cả 4 điểm VM Type 4 đều được bảo toàn cùng 2 điểm WYN = 6 camera; không điểm Type 4 nào lây tốc độ 120 hay 40
+            self.assertEqual(len(cams), 6)
+            for hd in (170, 350, 86, 8):
+                pt = [c for c in cams if c["heading"] == hd]
+                self.assertEqual(len(pt), 1)
+                self.assertEqual(pt[0]["speed"], -1)
 
     def test_restores_40_and_45_speed_signs_per_vietmap_standard(self):
         with tempfile.TemporaryDirectory() as td:
@@ -504,11 +512,14 @@ class TestBuildCleanAlertsRules(unittest.TestCase):
             signs = _read_signs(out_dir / "signs.bin")
             lights = [s for s in signs if s["sign_type"] == 6]
             self.assertEqual(len(cams), 3)
-            # Chỉ giữ đèn ở điểm 3 (21.14) và điểm 4 (21.16); điểm 5 bị camera WYN loại bỏ đèn OSM
+            # Điểm 1 (21.10): VM Type 11 cam + WYN cam -> dropped_vm_and_wyn_cam_light
+            # Điểm 2 (21.12): Không có VM + WYN cam(-1) -> dropped_wyn_only_cam_osm_light
+            # Điểm 5 (21.18): VM Type 4 cam + WYN cam(-1) -> dropped_vm_and_wyn_cam_light
+            # Chỉ giữ đèn ở điểm 3 (21.14) và điểm 4 (21.16)
             light_lats = sorted(round(l["lat"], 3) for l in lights)
             self.assertEqual(light_lats, [21.14, 21.16])
-            self.assertEqual(stats["light_cleanup"]["dropped_vm_and_wyn_cam_light"], 1)
-            self.assertEqual(stats["light_cleanup"]["dropped_wyn_only_cam_osm_light"], 2)
+            self.assertEqual(stats["light_cleanup"]["dropped_vm_and_wyn_cam_light"], 2)
+            self.assertEqual(stats["light_cleanup"]["dropped_wyn_only_cam_osm_light"], 1)
 
     def test_roadsen_snapper_ignores_distant_cross_street_and_snaps_main_road(self):
         with tempfile.TemporaryDirectory() as td:
@@ -551,6 +562,82 @@ class TestBuildCleanAlertsRules(unittest.TestCase):
             self.assertEqual(len(cams), 1)
             # Phải bắt theo đường chính Bắc-Nam (heading 0), không bị đường ngang 27m làm giữ góc 65°
             self.assertEqual(cams[0]["heading"], 0)
+
+    def test_validate_alerts_passes_with_type4_and_type11_without_wyn(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            secrect_bin = tmp / "secrect.bin"
+            osm_gt = tmp / "osm_gt.json"
+            curated = tmp / "curated"
+            curated.mkdir(parents=True, exist_ok=True)
+            out_dir = tmp / "out"
+
+            _write_secrect_bin(secrect_bin, [
+                "106.540641,20.989626,4,0,1,189",
+                "106.540708,20.989661,4,0,1,100",
+                "106.541977,20.998270,11,0,1,1",
+                "105.840000,21.040000,1,40,1,90",
+                "105.845000,21.045000,8,0,1,0",
+            ])
+            _write_osm_gt(osm_gt, [
+                [20.989650, 106.540660],  # Trùng VM Type 4 -> bị loại
+                [21.070000, 105.870000],  # Ngoài vùng camera -> được giữ
+            ])
+
+            build_clean_alerts(
+                wyn_csv=None,
+                secrect_bin=secrect_bin,
+                output_dir=out_dir,
+                version_str="2026.11.29.0002",
+                alerts_only=True,
+                curated_dir=curated,
+                osm_gt_path=osm_gt,
+                sign_output=False,
+            )
+            errors = validate_alerts.validate_alerts_dir(out_dir, vietmap_path=secrect_bin)
+            self.assertEqual(errors, [])
+
+    def test_existing_camera_mismatched_speed_and_quantized_dup_filtered_by_roadsen(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            roadsen_tsv = tmp / "roadsen.tsv"
+            roadsen_tsv.write_text(
+                "10\t0\tCao toc HN-HP\t0\t0\t120\t120\t106.54000\t20.79000\t106.55000\t20.79000\n",
+                encoding="utf-8",
+            )
+            secrect_bin = tmp / "secrect.bin"
+            curated = tmp / "curated"
+            curated.mkdir(parents=True, exist_ok=True)
+            out_dir = tmp / "out"
+
+            # VM Type 4 tại (20.79000, 106.54500) hướng 90 (tốc độ đường = 120)
+            _write_secrect_bin(secrect_bin, ["106.545000,20.790000,4,0,1,90"])
+            # existing_cameras có:
+            # 1) bản sao lượng tử cách 0.7m (20.790006, 106.545000) bị lệch hướng 210 & tốc độ sai 60 (trái với 120)
+            # 2) điểm xa 500m tốc độ đúng 120 -> giữ nguyên 120
+            (curated / "existing_cameras.csv").write_text(
+                "lat,lon,speed_limit,heading\n"
+                "20.790006,106.545000,60,210\n"
+                "20.790000,106.549500,120,90\n",
+                encoding="utf-8",
+            )
+
+            build_clean_alerts(
+                wyn_csv=None,
+                secrect_bin=secrect_bin,
+                output_dir=out_dir,
+                version_str="2026.11.29.0003",
+                alerts_only=True,
+                curated_dir=curated,
+                roadsen_tsv_path=roadsen_tsv,
+                sign_output=False,
+            )
+            cams = _read_cameras(out_dir / "cameras.bin")
+            self.assertEqual(len(cams), 2)
+            vm_cam = [c for c in cams if abs(c["lon"] - 106.545) < 1e-4][0]
+            ex_cam = [c for c in cams if abs(c["lon"] - 106.5495) < 1e-4][0]
+            self.assertEqual(vm_cam["speed"], -1)
+            self.assertEqual(ex_cam["speed"], 120)
 
 
 if __name__ == "__main__":

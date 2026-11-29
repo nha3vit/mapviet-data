@@ -1,24 +1,25 @@
 #!/usr/bin/env python3
 """
-build_clean_alerts.py — Hợp nhất 5 nguồn dữ liệu (VietMap edogen + VietMap roadsen +
-WYN + existing_cameras + OSM) thành cameras.bin & signs.bin chuẩn cho Map Việt.
+build_clean_alerts.py — Hợp nhất dữ liệu chuẩn (VietMap edogen + VietMap roadsen +
+CURATED/existing_cameras + OSM) thành cameras.bin & signs.bin sạch cho Map Việt.
 
-Quy chuẩn đã kiểm chứng chéo toàn quốc:
-1. Camera 5 tầng (cameras.bin, struct <QiihH>, speed=-1 hoặc 30..120 bội số 5):
+Quy chuẩn đã kiểm chứng từ dữ liệu gốc (secrect.bin T10/T11 & SpeedMap M1/M2):
+1. Camera (cameras.bin, struct <QiihH>, speed=-1 hoặc 30..120 bội số 5):
    - Tầng 0: custom_cameras.csv (điểm thực địa hiệu chỉnh tay).
-   - Tầng 1: VietMap Type 11 (5.703 camera chuẩn hướng) -> kế thừa tốc độ nếu khớp WYN/ex_cam <= 40m cùng hướng, else -1.
-   - Tầng 2: WYN kind='camera' -> sửa hướng lỗi (hd=15/0xFFFF hoặc lệch >50° qua roadsen, bảo vệ đường đôi >=135°) & khử trùng 30m.
-   - Tầng 3: WYN sign_type=2 CHỈ KHI kiểm chứng chéo khớp VM Type 4 hoặc existing_cameras <= 40m -> đưa vào cameras.bin.
-   - Tầng 4: existing_cameras.csv (7.753 điểm chuẩn hướng/tốc độ) -> bổ sung & nâng cấp tốc độ cho camera chưa rõ tốc độ.
+   - Tầng 1: VietMap Type 11 (5.703 camera chuẩn hướng) -> kế thừa tốc độ hợp lệ (>40 km/h cùng trục <=40m từ curated/existing_cameras), mặc định -1.
+   - Tầng 2: VietMap Type 4 (35.020 camera phạt nguội/giám sát SpeedMap M1/M2) -> đưa toàn bộ vào cameras.bin (khử trùng <=30m cùng hướng <=45° với Tầng 0/1, giữ nguyên chiều ngược >=135°).
+   - Tầng 3: WYN tùy chọn (CHỈ nạp khi truyền tường minh --wyn hợp lệ; mặc định tắt để tránh dữ liệu WYN giả/lỗi cũ).
+   - Tầng 4: existing_cameras.csv (7.753 điểm, đã nắn hướng theo roadsen) -> bổ sung & nâng cấp tốc độ >40 km/h cùng hướng.
    - Tầng 5: OSM highway=speed_camera (nếu có .osm.pbf).
-   - Tầng 6: VM Type 4 cứu hướng đối diện cho camera WYN/ex_cam cùng trục đường <= 40m (không kế thừa tốc độ <= 40 km/h từ nhánh rẽ).
 2. Đèn tín hiệu giao thông (signType=6):
-   - Gộp WYN (khử hd=15 -> 0xFFFF, dedup 25m) + OSM traffic_signals ngoài 20m (bảo vệ hai chiều đại lộ > 20m).
+   - Gộp WYN tùy chọn (nếu có) + OSM traffic_signals ngoài 20m (bảo vệ hai chiều đại lộ >20m).
+   - Loại bỏ đèn OSM nằm trong <=60m quanh bất kỳ camera VietMap (Type 4 hoặc Type 11) hay Curated nào (ưu tiên VietMap > OSM, chống báo nhầm camera thành đèn đỏ).
+   - Loại bỏ đèn ảo trên motorway (15m), cầu vượt (bridge 15m), đèn đi bộ giữa đoạn (90m).
 3. Biển báo (signs.bin VNSG v1, 20 bytes/record):
    - VM Type 1 (30..120 bội số 5, bao gồm cả 40 & 45 km/h theo chuẩn VietMap) -> signType=1.
    - VM Type 2/3 -> signType=2 subType=0/1 (KDC R.420/R.421).
    - VM Type 5/6 -> signType=3 subType=0/1 flags=1 (Cấm vượt hiển thị HUD, không đọc TTS).
-   - Trạm thu phí: WYN st=5 + VM Type 8 ngoài 300m + OSM ngoài 300m -> signType=5.
+   - Trạm thu phí: WYN st=5 (nếu có) + VM Type 8 ngoài 300m + OSM ngoài 300m -> signType=5.
    - Hầm đường bộ: VM Type 9 -> signType=10 subType=9.
    - Giao cắt đường sắt / cầu nguy hiểm: VM Type 7 & Type 10 khớp OSM railway=level_crossing|rail
      hoặc bridge=* / FLAG_BRIDGE trong <= 50m -> signType=10 subType=7 (AlertType.DANGER).
@@ -181,6 +182,25 @@ class _RoadsenSnapper:
         if not self.has_juncs:
             return True
         return bool(self.junc_grid.query(lat, lon, radius_m))
+
+    def is_speed_consistent(self, lat: float, lon: float, hd: int, spd: int) -> bool:
+        """Kiểm tra tốc độ camera bổ sung (vd existing_cameras) có khớp tốc độ đường roadsen gần nhất hay không."""
+        if not self.enabled or spd <= 0:
+            return True
+        cands = self.grid.query(lat, lon, max_m=45.0)
+        matched_spds: set[int] = set()
+        for _, (la1, lo1, la2, lo2, sa, sb) in cands:
+            d, seg_hd = _pt_seg_dist_and_hd(lat, lon, la1, lo1, la2, lo2)
+            if d > 35.0:
+                continue
+            if hd == DIR_OMNI or heading_diff(hd, seg_hd) <= 45.0 or heading_diff(hd, (seg_hd + 180.0) % 360.0) <= 45.0:
+                if sa > 0:
+                    matched_spds.add(sa)
+                if sb > 0:
+                    matched_spds.add(sb)
+        if not matched_spds:
+            return True
+        return spd in matched_spds
 
     def snap(self, lat: float, lon: float, raw_hd: int | None, max_m: float = 35.0):
         if not self.enabled:
@@ -413,7 +433,7 @@ def _load_danger_refs(
 
 
 def build_clean_alerts(
-    wyn_csv: Path,
+    wyn_csv: Path | None,
     secrect_bin: Path,
     output_dir: Path,
     version_str: str | None = None,
@@ -466,42 +486,46 @@ def build_clean_alerts(
         print("      + Đã kích hoạt bộ bắt hướng roadsen.bin")
 
     try:
-        # 2. Nạp WYN
-        print(f"[2/5] Đang đọc dữ liệu WYN từ {wyn_csv}...")
+        # 2. Nạp WYN tùy chọn (chỉ đọc khi truyền tường minh tệp WYN sạch; mặc định bỏ wyn_points.csv lỗi)
         wyn_cameras: list[dict] = []
         wyn_st2_candidates: list[dict] = []
         wyn_raw_lights: list[dict] = []
         wyn_tolls: list[dict] = []
-        with open(wyn_csv, "r", encoding="utf-8-sig") as f:
-            for r in csv.DictReader(f):
-                lat = float(r["lat"])
-                lon = float(r["lon"])
-                kind = (r.get("kind") or "").strip()
-                st = (r.get("sign_type") or "").strip()
-                raw_spd = int(float(r["speed_kmh"] or 0))
-                raw_hd_str = (r.get("heading") or "").strip()
-                hd = _parse_csv_heading(raw_hd_str)
+        if wyn_csv is not None and wyn_csv.exists():
+            print(f"[2/5] Đang đọc dữ liệu WYN bổ sung từ {wyn_csv}...")
+            with open(wyn_csv, "r", encoding="utf-8-sig") as f:
+                for r in csv.DictReader(f):
+                    lat = float(r["lat"])
+                    lon = float(r["lon"])
+                    kind = (r.get("kind") or "").strip()
+                    st = (r.get("sign_type") or "").strip()
+                    raw_spd = int(float(r["speed_kmh"] or 0))
+                    raw_hd_str = (r.get("heading") or "").strip()
+                    hd = _parse_csv_heading(raw_hd_str)
 
-                if kind == "camera":
-                    spd = -1 if _is_wyn_hd_speed_artifact(raw_spd, hd) else clean_camera_speed(raw_spd)
-                    wyn_cameras.append({"lat": lat, "lon": lon, "speed": spd, "heading": hd})
-                elif kind == "light":
-                    wyn_raw_lights.append({"lat": lat, "lon": lon, "heading": hd})
-                elif st == "2":
-                    wyn_st2_candidates.append({"lat": lat, "lon": lon, "speed": clean_camera_speed(raw_spd), "heading": hd})
-                elif st == "5":
-                    wyn_tolls.append({"lat": lat, "lon": lon})
-                # Các WYN st=3, 10 hoặc st khác đều bị loại trừ chống nhiễu
+                    if kind == "camera":
+                        spd = -1 if _is_wyn_hd_speed_artifact(raw_spd, hd) else clean_camera_speed(raw_spd)
+                        wyn_cameras.append({"lat": lat, "lon": lon, "speed": spd, "heading": hd})
+                    elif kind == "light":
+                        wyn_raw_lights.append({"lat": lat, "lon": lon, "heading": hd})
+                    elif st == "2":
+                        wyn_st2_candidates.append({"lat": lat, "lon": lon, "speed": clean_camera_speed(raw_spd), "heading": hd})
+                    elif st == "5":
+                        wyn_tolls.append({"lat": lat, "lon": lon})
+        else:
+            print("[2/5] Bỏ qua nguồn WYN cũ (chỉ dùng VietMap + Curated + OSM)...")
 
         # 3. Nạp nguồn tùy chỉnh + existing_cameras + OSM
         if curated_dir is None:
-            curated_candidates = [
-                wyn_csv.parent.parent / "curated",
+            curated_candidates = []
+            if wyn_csv is not None:
+                curated_candidates.append(wyn_csv.parent.parent / "curated")
+            curated_candidates.extend([
+                SCRIPT_DIR / "sources" / "curated",
                 REPO_ROOT / "data-pipeline" / "sources" / "curated",
                 REPO_ROOT / "sources" / "curated",
-                SCRIPT_DIR / "sources" / "curated",
-            ]
-            curated_dir = next((p for p in curated_candidates if p.exists()), wyn_csv.parent.parent / "curated")
+            ])
+            curated_dir = next((p for p in curated_candidates if p.exists()), SCRIPT_DIR / "sources" / "curated")
 
         curated_cams: list[dict] = []
         curated_cams_path = curated_dir / "custom_cameras.csv"
@@ -620,8 +644,25 @@ def build_clean_alerts(
         for wc in wyn_cameras:
             wcam_grid.add(wc["lat"], wc["lon"], wc)
 
-        excam_grid = _SpatialGrid(cell_deg=0.001)
+        cur_cam_grid = _SpatialGrid(cell_deg=0.001)
+        for cc in curated_cams:
+            cur_cam_grid.add(cc["lat"], cc["lon"], cc)
+
+        ex_cams_snapped: list[dict] = []
+        excam_hd_fixed_pre = 0
         for ec in ex_cams:
+            fixed_hd, was_fixed = snapper.fix_heading(ec["lat"], ec["lon"], ec["heading"], from_omni_fallback=True)
+            if was_fixed:
+                excam_hd_fixed_pre += 1
+            ex_cams_snapped.append({
+                "lat": ec["lat"],
+                "lon": ec["lon"],
+                "speed": ec["speed"],
+                "heading": fixed_hd,
+            })
+
+        excam_grid = _SpatialGrid(cell_deg=0.001)
+        for ec in ex_cams_snapped:
             excam_grid.add(ec["lat"], ec["lon"], ec)
 
         wst2_verified_grid = _SpatialGrid(cell_deg=0.001)
@@ -675,11 +716,14 @@ def build_clean_alerts(
         for lrec in raw_lights:
             la, lo = lrec["lat"], lrec["lon"]
             has_vm11_cam = bool(vm11_grid.query(la, lo, cam_suppress_radius_m))
+            has_vm4_cam = bool(vm4_grid.query(la, lo, cam_suppress_radius_m))
+            has_vm_cam = has_vm11_cam or has_vm4_cam
             has_wyn_cam = bool(wcam_grid.query(la, lo, cam_suppress_radius_m)) or bool(
                 wst2_verified_grid.query(la, lo, cam_suppress_radius_m)
             )
+            has_curated_cam = bool(cur_cam_grid.query(la, lo, cam_suppress_radius_m))
             has_ex_cam = bool(excam_grid.query(la, lo, cam_suppress_radius_m))
-            has_any_cam = has_vm11_cam or has_wyn_cam or has_ex_cam
+            has_any_cam = has_vm_cam or has_wyn_cam or has_curated_cam or has_ex_cam
             # WYN kind='light' với heading=15 thực chất là điểm OSM (99.1%), chỉ coi là đèn WYN độc lập nếu hd!=15
             is_osm_light = (not lrec["is_wyn"]) or (lrec.get("raw_hd") == 15)
 
@@ -694,21 +738,20 @@ def build_clean_alerts(
             if lrec["is_wyn"] and len(osm_lights) >= 100 and not osm_sig_grid.query(la, lo, 50.0):
                 light_filter_stats["dropped_stale_wyn_not_in_osm"] += 1
                 continue
-            # L3a: Nguyên tắc VietMap > WYN > OSM cho điểm camera vs đèn tín hiệu (<= 60m):
-            # 1) VietMap là camera (VM11) và WYN cũng là camera -> bỏ qua điểm dữ liệu OSM/OSM-derived
-            if has_vm11_cam and has_wyn_cam:
+            # L3a: Ưu tiên Camera VietMap (Type 11 + Type 4) / Curated > WYN > OSM (<= 60m):
+            if has_vm_cam and has_wyn_cam:
                 light_filter_stats["dropped_vm_and_wyn_cam_light"] += 1
                 continue
-            # 2) VietMap là camera (VM11) -> ưu tiên VietMap, bỏ đèn OSM
-            if has_vm11_cam and is_osm_light:
-                light_filter_stats["dropped_vm11_cam_osm_light"] += 1
+            if has_vm_cam and is_osm_light:
+                if has_vm11_cam:
+                    light_filter_stats["dropped_vm11_cam_osm_light"] += 1
+                else:
+                    light_filter_stats["dropped_vm4_cam_osm_light"] += 1
                 continue
-            # 3) WYN xác định là camera (wcam hoặc st=2 kiểm chứng chéo) -> ưu tiên WYN, bỏ đèn OSM (không để VM Type 4 chặn)
             if has_wyn_cam and is_osm_light:
                 light_filter_stats["dropped_wyn_only_cam_osm_light"] += 1
                 continue
-            # 4) Camera nền curated (existing_cameras) gần đèn OSM -> bỏ đèn OSM
-            if has_ex_cam and is_osm_light:
+            if (has_curated_cam or has_ex_cam) and is_osm_light:
                 light_filter_stats["dropped_speed_or_excam_osm_light"] += 1
                 continue
             # L3b: Không nằm gần ngã giao roadsen <= 90m mà lại trùng camera (giữa đoạn) hoặc là đèn đi bộ thuần
@@ -739,21 +782,48 @@ def build_clean_alerts(
                 "desc": f"Biển hiệu chỉnh ({cs['sign_type']})",
             })
 
-        # Hợp nhất Camera 6 tầng
+        # Hợp nhất Camera ưu tiên VietMap (Type 11 + Type 4) > Curated > OSM
         final_cameras: list[dict] = []
         cam_grid = _SpatialGrid(cell_deg=0.001)
         cam_stats = Counter()
+        cam_stats["excam_hd_fixed"] = excam_hd_fixed_pre
 
-        def find_dup_and_promote(lat: float, lon: float, hd: int, spd_cand: int, rad_m: float = RADIUS_CAM_DEDUP_M):
+        def _inherit_cam_speed(lat: float, lon: float, hd: int, allow_opposite: bool = False) -> int:
+            match_dir = is_collinear_or_opposite if allow_opposite else is_same_heading
+            for grid_ref in (wcam_grid, excam_grid):
+                for _, ref in grid_ref.query(lat, lon, RADIUS_CAM_MATCH_WYN_M):
+                    if (
+                        ref["speed"] > 40
+                        and match_dir(hd, ref["heading"], CAM_SAME_HEADING_DEG)
+                        and snapper.is_speed_consistent(lat, lon, hd, ref["speed"])
+                    ):
+                        return ref["speed"]
+            return -1
+
+        def find_dup_and_promote(
+            lat: float,
+            lon: float,
+            hd: int,
+            spd_cand: int,
+            rad_m: float = RADIUS_CAM_DEDUP_M,
+            min_promote_spd: int = 1,
+            colocated_m: float = 0.0,
+        ):
             for d, c in cam_grid.query(lat, lon, rad_m):
                 same_dir = (
-                    is_same_heading(hd, c["heading"], CAM_SAME_HEADING_DEG)
+                    (colocated_m > 0.0 and d <= colocated_m)
+                    or is_same_heading(hd, c["heading"], CAM_SAME_HEADING_DEG)
                     or (d < 5.0 and (hd == 0 or c["heading"] == 0))
                 )
                 if same_dir:
-                    if c["speed"] <= 0 and spd_cand > 0:
-                        c["speed"] = spd_cand
-                        cam_stats["spd_promoted_on_merge"] += 1
+                    if c["speed"] <= 0 and spd_cand >= min_promote_spd:
+                        # Chỉ nâng cấp tốc độ nếu góc hợp hướng & tốc độ khớp roadsen
+                        if (
+                            is_same_heading(hd, c["heading"], CAM_SAME_HEADING_DEG)
+                            and snapper.is_speed_consistent(c["lat"], c["lon"], c["heading"], spd_cand)
+                        ):
+                            c["speed"] = spd_cand
+                            cam_stats["spd_promoted_on_merge"] += 1
                     return c
             return None
 
@@ -774,7 +844,63 @@ def build_clean_alerts(
             final_cameras.append(rec)
             cam_stats["curated_added"] += 1
 
-        # Tầng 1: WYN kind='camera' (sửa hướng lỗi qua roadsen & khử trùng 30m)
+        # Tầng 1: VietMap Type 11 (chuẩn hướng; ưu tiên cao hơn Type 4 khi trùng <= 30m cùng hướng)
+        for p in vm_type11:
+            if find_dup_and_promote(p.lat, p.lon, p.heading, -1, RADIUS_CAM_DEDUP_M):
+                cam_stats["vm11_internal_dup"] += 1
+                continue
+            spd = _inherit_cam_speed(p.lat, p.lon, p.heading, allow_opposite=False)
+            rec = {
+                "lat": p.lat,
+                "lon": p.lon,
+                "speed": spd,
+                "heading": p.heading,
+                "source_code": 1,
+                "source_name": "VietMap",
+                "desc": "Camera theo dõi tốc độ" if spd > 0 else "Camera phạt nguội (VietMap Type 11)",
+            }
+            cam_grid.add(p.lat, p.lon, rec)
+            final_cameras.append(rec)
+            cam_stats["vm11_added"] += 1
+
+        # Tầng 2: VietMap Type 4 (bảo toàn 100% toàn quốc vào cameras.bin; chỉ khử trùng <= 30m cùng hướng)
+        vm_type4_speed_added = 0
+        vm_type4_redlight_added = 0
+        vm_type4_surveillance_added = 0
+        vm_type4_dropped_dup = 0
+        vm_type4_skipped_no_ref = 0
+
+        for p in vm_type4:
+            if find_dup_and_promote(p.lat, p.lon, p.heading, -1, RADIUS_CAM_DEDUP_M):
+                vm_type4_dropped_dup += 1
+                continue
+            spd = _inherit_cam_speed(p.lat, p.lon, p.heading, allow_opposite=True)
+            near_signal = bool(
+                light_grid.query(p.lat, p.lon, RADIUS_LIGHT_MATCH_M)
+                or osm_sig_grid.query(p.lat, p.lon, RADIUS_LIGHT_MATCH_M)
+            )
+            if spd > 0:
+                vm_type4_speed_added += 1
+                desc = f"Camera tốc độ {spd} km/h (VM Type 4)"
+            elif near_signal:
+                vm_type4_redlight_added += 1
+                desc = "Camera vượt đèn đỏ (VM Type 4)"
+            else:
+                vm_type4_surveillance_added += 1
+                desc = "Camera phạt nguội (VM Type 4)"
+            rec = {
+                "lat": p.lat,
+                "lon": p.lon,
+                "speed": spd,
+                "heading": p.heading,
+                "source_code": 1,
+                "source_name": "VietMap",
+                "desc": desc,
+            }
+            cam_grid.add(p.lat, p.lon, rec)
+            final_cameras.append(rec)
+
+        # Tầng 3: WYN tùy chọn (chỉ chạy khi truyền tường minh --wyn)
         for wc in wyn_cameras:
             fixed_hd, was_fixed = snapper.fix_heading(wc["lat"], wc["lon"], wc["heading"], from_omni_fallback=True)
             if was_fixed:
@@ -795,35 +921,6 @@ def build_clean_alerts(
             final_cameras.append(rec)
             cam_stats["wcam_added"] += 1
 
-        # Tầng 2: VietMap Type 11 (chuẩn hướng; bổ sung ngoài 30m cùng hướng WYN, kế thừa tốc độ từ ex_cam <= 40m)
-        for p in vm_type11:
-            if find_dup_and_promote(p.lat, p.lon, p.heading, -1, RADIUS_CAM_DEDUP_M):
-                cam_stats["vm11_internal_dup"] += 1
-                continue
-            spd = -1
-            for _, wc in wcam_grid.query(p.lat, p.lon, RADIUS_CAM_MATCH_WYN_M):
-                if wc["speed"] > 0 and is_same_heading(p.heading, wc["heading"], CAM_SAME_HEADING_DEG):
-                    spd = wc["speed"]
-                    break
-            if spd < 0:
-                for _, ec in excam_grid.query(p.lat, p.lon, RADIUS_CAM_MATCH_WYN_M):
-                    if ec["speed"] > 0 and is_same_heading(p.heading, ec["heading"], CAM_SAME_HEADING_DEG):
-                        spd = ec["speed"]
-                        break
-            rec = {
-                "lat": p.lat,
-                "lon": p.lon,
-                "speed": spd,
-                "heading": p.heading,
-                "source_code": 1,
-                "source_name": "VietMap",
-                "desc": "Camera theo dõi tốc độ" if spd > 0 else "Camera phạt nguội (VietMap Type 11)",
-            }
-            cam_grid.add(p.lat, p.lon, rec)
-            final_cameras.append(rec)
-            cam_stats["vm11_added"] += 1
-
-        # Tầng 3: WYN sign_type=2 kiểm chứng chéo với VM Type 4 hoặc existing_cameras <= 40m
         for wst in wyn_st2_candidates:
             has_vm4 = bool(vm4_grid.query(wst["lat"], wst["lon"], RADIUS_CAM_MATCH_WYN_M))
             has_ex = bool(excam_grid.query(wst["lat"], wst["lon"], RADIUS_CAM_MATCH_WYN_M))
@@ -836,11 +933,7 @@ def build_clean_alerts(
             if find_dup_and_promote(wst["lat"], wst["lon"], fixed_hd, -1, RADIUS_CAM_DEDUP_M):
                 cam_stats["wst2_merged_dup"] += 1
                 continue
-            spd = -1
-            for _, ec in excam_grid.query(wst["lat"], wst["lon"], RADIUS_CAM_MATCH_WYN_M):
-                if ec["speed"] > 0 and is_same_heading(fixed_hd, ec["heading"], CAM_SAME_HEADING_DEG):
-                    spd = ec["speed"]
-                    break
+            spd = _inherit_cam_speed(wst["lat"], wst["lon"], fixed_hd, allow_opposite=False)
             rec = {
                 "lat": wst["lat"],
                 "lon": wst["lon"],
@@ -854,22 +947,21 @@ def build_clean_alerts(
             final_cameras.append(rec)
             cam_stats["wst2_added"] += 1
 
-        # Tầng 4: existing_cameras.csv
-        for ec in ex_cams:
-            fixed_hd, was_fixed = snapper.fix_heading(ec["lat"], ec["lon"], ec["heading"], from_omni_fallback=True)
-            if was_fixed:
-                cam_stats["excam_hd_fixed"] += 1
-            if find_dup_and_promote(ec["lat"], ec["lon"], fixed_hd, ec["speed"], RADIUS_CAM_DEDUP_M):
+        # Tầng 4: existing_cameras.csv (đã nắn hướng; khử bản sao lượng tử <=3m quanh VietMap & lọc tốc độ lệch roadsen)
+        for ec in ex_cams_snapped:
+            fixed_hd = ec["heading"]
+            if find_dup_and_promote(ec["lat"], ec["lon"], fixed_hd, ec["speed"], RADIUS_CAM_DEDUP_M, min_promote_spd=41, colocated_m=3.0):
                 cam_stats["excam_merged_dup"] += 1
                 continue
+            spd_out = ec["speed"] if (ec["speed"] <= 0 or snapper.is_speed_consistent(ec["lat"], ec["lon"], fixed_hd, ec["speed"])) else -1
             rec = {
                 "lat": ec["lat"],
                 "lon": ec["lon"],
-                "speed": ec["speed"],
+                "speed": spd_out,
                 "heading": fixed_hd,
                 "source_code": 0,
                 "source_name": "CURATED_EXISTING",
-                "desc": f"Camera tốc độ {ec['speed']} km/h" if ec["speed"] > 0 else "Camera phạt nguội",
+                "desc": f"Camera tốc độ {spd_out} km/h" if spd_out > 0 else "Camera phạt nguội",
             }
             cam_grid.add(ec["lat"], ec["lon"], rec)
             final_cameras.append(rec)
@@ -893,60 +985,6 @@ def build_clean_alerts(
             cam_grid.add(la, lo, rec)
             final_cameras.append(rec)
             cam_stats["osmcam_added"] += 1
-
-        # Tầng 6: Cứu hướng đối diện VM Type 4 khi khớp camera WYN/ex_cam cùng trục <= 40m
-        # Quy tắc an toàn: KHÔNG khớp đường cắt vuông góc và KHÔNG kế thừa tốc độ <= 40 km/h (nhánh rẽ)
-        ref_cams = wyn_cameras + ex_cams
-        ref_cam_grid = _SpatialGrid(cell_deg=0.001)
-        for rc in ref_cams:
-            ref_cam_grid.add(rc["lat"], rc["lon"], rc)
-
-        vm_type4_speed_added = 0
-        vm_type4_redlight_added = 0
-        vm_type4_surveillance_added = 0
-        vm_type4_dropped_dup = 0
-        vm_type4_skipped_no_ref = 0
-
-        for p in vm_type4:
-            matches = [
-                (d, rc)
-                for d, rc in ref_cam_grid.query(p.lat, p.lon, RADIUS_CAM_MATCH_WYN_M)
-                if is_collinear_or_opposite(p.heading, rc["heading"], CAM_SAME_HEADING_DEG)
-            ]
-            if not matches:
-                vm_type4_skipped_no_ref += 1
-                continue
-            # Chỉ cứu các hướng chưa được bao phủ trong 30m cùng hướng
-            if find_dup_and_promote(p.lat, p.lon, p.heading, -1, RADIUS_CAM_DEDUP_M):
-                vm_type4_dropped_dup += 1
-                continue
-            # Chỉ kế thừa tốc độ > 40 km/h (chặn lây tốc độ <= 40 km/h từ nhánh rẽ sang làn chính)
-            _, rc_best = matches[0]
-            spd = rc_best["speed"] if rc_best["speed"] > 40 else -1
-            near_signal = bool(
-                light_grid.query(p.lat, p.lon, RADIUS_LIGHT_MATCH_M)
-                or osm_sig_grid.query(p.lat, p.lon, RADIUS_LIGHT_MATCH_M)
-            )
-            if spd > 0:
-                vm_type4_speed_added += 1
-                desc = f"Camera tốc độ {spd} km/h (VM Type 4)"
-            elif near_signal:
-                vm_type4_redlight_added += 1
-                desc = "Camera vượt đèn đỏ (VM Type 4)"
-            else:
-                vm_type4_surveillance_added += 1
-                desc = "Camera đối hướng (VM Type 4)"
-            rec = {
-                "lat": p.lat,
-                "lon": p.lon,
-                "speed": spd,
-                "heading": p.heading,
-                "source_code": 1,
-                "source_name": "VietMap",
-                "desc": desc,
-            }
-            cam_grid.add(p.lat, p.lon, rec)
-            final_cameras.append(rec)
 
         # 5. Xử lý Biển báo (signs.bin)
         print("[4/5] Đang phân loại và đóng gói biển báo chuẩn Map Việt...")
@@ -1227,8 +1265,8 @@ def find_default_out() -> Path:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Hợp nhất đa nguồn VietMap + WYN + existing_cameras + OSM -> Map Việt.")
-    parser.add_argument("--wyn", type=Path, default=find_default_wyn())
+    parser = argparse.ArgumentParser(description="Hợp nhất dữ liệu VietMap + curated/existing_cameras + OSM -> Map Việt.")
+    parser.add_argument("--wyn", type=Path, default=None, help="Đường dẫn file WYN tùy chọn (mặc định tắt nguồn WYN cũ)")
     parser.add_argument("--vietmap", type=Path, default=find_default_vietmap())
     parser.add_argument("--vietmap-manifest", type=Path, default=None)
     parser.add_argument("--roadsen-tsv", type=Path, default=None)

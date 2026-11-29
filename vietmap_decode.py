@@ -9,17 +9,17 @@ Bản chất file secrect.bin:
   - Phân vùng edogen.bin: Dữ liệu cảnh báo dạng text được mã hóa bằng bảng thế 1-byte cố định (Substitution Cipher)
   - Phân cách dòng bằng cụm byte: b'\\x83\\x71' (\\r\\n)
 
-Bảng phân loại VietMap type (xem chi tiết và bằng chứng tại docs/DATA_STANDARD.md và AGY_TASK_R5B_PENDING_TYPES.md):
+Bảng phân loại VietMap type (đã kiểm chứng trực tiếp từ secrect.bin T10/T11 & SpeedMap M1/M2):
   1  : Biển giới hạn tốc độ (speed_limit = km/h) (đã kiểm chứng)
   2  : R.420 vào khu đông dân cư (đã kiểm chứng)
   3  : R.421 hết khu đông dân cư (đã kiểm chứng)
-  4  : Đèn tín hiệu giao thông / nút giao có đèn (độ tin cậy cao - kiểm chứng OSM)
+  4  : Camera giám sát / phạt nguội SpeedMap M1/M2 (đã kiểm chứng T10->T11 & thực địa)
   5  : Bắt đầu đoạn cấm vượt (độ tin cậy trung bình)
   6  : Hết đoạn cấm vượt (độ tin cậy trung bình)
-  7  : Cảnh báo khác "Chú ý" (độ tin cậy thấp - app: "Chú ý đoạn đường phía trước")
+  7  : Cảnh báo khác "Chú ý" / giao cắt đường sắt-cầu (kiểm chứng theo OSM)
   8  : Trạm thu phí (đã kiểm chứng)
   9  : Hầm đường bộ (đã kiểm chứng)
-  10 : Cảnh báo khác (độ tin cậy thấp - app: chỉ vẽ, không đọc)
+  10 : Cảnh báo khác / giao cắt đường sắt-cầu (kiểm chứng theo OSM)
   11 : Camera giám sát giao thông / phạt nguội (đã kiểm chứng)
 
 Định dạng dòng sau giải mã:
@@ -49,7 +49,8 @@ REVERSE_SUBSTITUTION = {v: k for k, v in SUBSTITUTION.items()}
 TYPE_SPEED_LIMIT          = 1
 TYPE_RESIDENT_ENTER        = 2      # R.420 vào khu đông dân cư   (đã kiểm chứng)
 TYPE_RESIDENT_EXIT         = 3      # R.421 hết khu đông dân cư   (đã kiểm chứng)
-TYPE_SIGNAL                = 4      # Đèn tín hiệu / nút giao có đèn (độ tin cậy cao)
+TYPE_CAMERA_GENERAL       = 4      # Camera giám sát / phạt nguội SpeedMap M1/M2 (kiểm chứng T10->T11)
+TYPE_SIGNAL               = TYPE_CAMERA_GENERAL  # Alias tương thích ngược cho tests/script cũ
 TYPE_NO_OVERTAKING_START   = 5      # Bắt đầu đoạn cấm vượt       (độ tin cậy trung bình)
 TYPE_NO_OVERTAKING_END     = 6      # Hết đoạn cấm vượt           (độ tin cậy trung bình)
 TYPE_UNCLEAR_7             = 7      # Cảnh báo khác "Chú ý"       (độ tin cậy thấp)

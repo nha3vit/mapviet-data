@@ -3,14 +3,15 @@
 """
 validate_alerts.py — Kiểm định chi tiết gói cảnh báo giao thông (cameras.bin, signs.bin, stats.json).
 
-Các kiểm tra bắt buộc (theo PHASE18):
-1. cameras.bin <= 400 KB, signs.bin <= 3.5 MB.
+Các kiểm tra bắt buộc (chuẩn SpeedMap M1/M2 secrect.bin):
+1. cameras.bin <= 1.5 MB, signs.bin <= 3.5 MB.
 2. Không có bất kỳ biển loại 4 nào trong signs.bin.
 3. Tốc độ tuân thủ chuẩn: chỉ biển loại 1 có tốc độ (0 hoặc bội số 5 trong [5, 130]); camera {-1, 0, bội số 5 trong [5, 130]}.
-4. Bảo toàn dữ liệu VietMap: không thất thoát điểm VietMap; giữ nguyên toạ độ E7, loại, tốc độ, hướng (trừ loại 8: hướng -> 0xFFFF).
-5. 5.703 camera VietMap tốc độ 0.
-6. 0 cặp cảnh báo khác nguồn nằm trong bán kính trùng lặp (30m camera, 45m đèn tín hiệu, 20m biển khác).
+4. Bảo toàn dữ liệu VietMap: không thất thoát điểm VietMap (bao gồm cả Type 4 và Type 11 vào cameras.bin); giữ nguyên toạ độ E7, loại, tốc độ, hướng (trừ loại 8: hướng -> 0xFFFF).
+5. 0 cặp cảnh báo khác nguồn nằm trong bán kính trùng lặp (30m camera, 20m đèn/biển khác).
 """
+
+from __future__ import annotations
 
 import argparse
 import csv
@@ -31,7 +32,7 @@ CAMERA_FMT = "<QiihH"         # 20 bytes: id(8), lat_e7(4), lon_e7(4), speedLimi
 SIGN_HEADER_FMT = "<4sHIHII"  # 20 bytes
 SIGN_POINT_FMT = "<IiiHBBBBH" # 20 bytes: id(4), lat_e7(4), lon_e7(4), hd(2), type(1), spd(1), sub(1), flg(1), res(2)
 
-MAX_CAMERAS_SIZE = 400 * 1024       # 400 KB
+MAX_CAMERAS_SIZE = 1500 * 1024      # 1.5 MB (bảo toàn cả VM Type 4 + Type 11 + Curated)
 MAX_SIGNS_SIZE = 3500 * 1024        # 3.5 MB
 
 RADIUS_CAMERA_M = 30.0
@@ -175,7 +176,7 @@ def validate_alerts_dir(alerts_dir: Path, vietmap_path: Path | None = None) -> l
         stats = json.loads(stats_file.read_text(encoding="utf-8"))
         print(f"    - stats.json: vietmap_version={stats.get('vietmap_version')}")
         src_counts = stats.get("counts_by_source_and_type", {})
-        vm_cams_cnt = src_counts.get("VietMap", {}).get("camera", 0)
+        vm_cams_cnt = src_counts.get("VietMap", {}).get("camera_total", src_counts.get("VietMap", {}).get("camera", 0))
         vm_total_pts = sum(src_counts.get("VietMap", {}).values())
         print(f"      + VietMap points in stats: {vm_total_pts:,} (Camera: {vm_cams_cnt:,})")
 
@@ -224,7 +225,7 @@ def validate_alerts_dir(alerts_dir: Path, vietmap_path: Path | None = None) -> l
         for p in vm_clean:
             late7 = int(round(p.lat * 1e7))
             lone7 = int(round(p.lon * 1e7))
-            if p.type == 11:
+            if p.type in (4, 11):
                 gx, gy = int(p.lat / 0.001), int(p.lon / 0.001)
                 matched_cam = None
                 for dy in (-1, 0, 1):
@@ -242,7 +243,7 @@ def validate_alerts_dir(alerts_dir: Path, vietmap_path: Path | None = None) -> l
                     if matched_cam:
                         break
                 if not matched_cam:
-                    errors.append(f"Thiếu camera VietMap tại ({p.lat}, {p.lon})")
+                    errors.append(f"Thiếu camera VietMap type={p.type} tại ({p.lat}, {p.lon})")
                     continue
                 matched_vm += 1
                 vm_cams_matched += 1
@@ -279,7 +280,7 @@ def validate_alerts_dir(alerts_dir: Path, vietmap_path: Path | None = None) -> l
                 matched_vm += 1
 
         print(f"    - Khớp chính xác {matched_vm:,}/{len(vm_clean):,} điểm VietMap trong file nhị phân đầu ra.")
-        print(f"    - Camera VietMap Type 11 hợp lệ (tốc độ -1 hoặc bội số 5): {vm_cams_valid_speed:,}/{vm_cams_matched:,}")
+        print(f"    - Camera VietMap (Type 4 + Type 11) hợp lệ (tốc độ -1 hoặc bội số 5): {vm_cams_valid_speed:,}/{vm_cams_matched:,}")
 
         if matched_vm != len(vm_clean):
             errors.append(f"[LOI D2] Thất thoát dữ liệu VietMap: đầu vào {len(vm_clean):,} != đầu ra {matched_vm:,}")

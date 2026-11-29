@@ -250,6 +250,20 @@ def _parse_osm_dir(val: str | None) -> int | None:
         return None
 
 
+def _parse_csv_heading(val: str | None) -> int:
+    """Chuyển đổi heading CSV; giữ nguyên 0xFFFF (65535) và giá trị ngoài [0, 359] thành DIR_OMNI thay vì % 360 (= 15)."""
+    s = (val or "").strip()
+    if not s:
+        return DIR_OMNI
+    try:
+        v = int(round(float(s)))
+    except ValueError:
+        return DIR_OMNI
+    if v == DIR_OMNI or v < 0 or v >= 360:
+        return DIR_OMNI
+    return v
+
+
 def _is_wyn_hd_speed_artifact(spd: int, hd: int) -> bool:
     """Tránh coi nhầm góc hướng bị gán nhầm vào trường speed_kmh của WYN."""
     if spd <= 0:
@@ -466,7 +480,7 @@ def build_clean_alerts(
                 st = (r.get("sign_type") or "").strip()
                 raw_spd = int(float(r["speed_kmh"] or 0))
                 raw_hd_str = (r.get("heading") or "").strip()
-                hd = (int(float(raw_hd_str)) % 360) if raw_spd is not None and raw_hd_str != "" else DIR_OMNI
+                hd = _parse_csv_heading(raw_hd_str)
 
                 if kind == "camera":
                     spd = -1 if _is_wyn_hd_speed_artifact(raw_spd, hd) else clean_camera_speed(raw_spd)
@@ -500,7 +514,7 @@ def build_clean_alerts(
                         "lat": float(r["lat"]),
                         "lon": float(r["lon"]),
                         "speed": clean_camera_speed(int(float(r.get("speed") or 0))),
-                        "heading": int(float(r["heading"])) % 360 if (r.get("heading") or "").strip() else DIR_OMNI,
+                        "heading": _parse_csv_heading(r.get("heading")),
                     })
 
         curated_signs: list[dict] = []
@@ -513,7 +527,7 @@ def build_clean_alerts(
                     curated_signs.append({
                         "lat": float(r["lat"]),
                         "lon": float(r["lon"]),
-                        "heading": int(float(r["heading"])) % 360 if (r.get("heading") or "").strip() else DIR_OMNI,
+                        "heading": _parse_csv_heading(r.get("heading")),
                         "sign_type": int(r["sign_type"]),
                         "sub_type": int(r.get("sub_type") or 0),
                         "speed": int(r.get("speed") or 0),
@@ -531,7 +545,7 @@ def build_clean_alerts(
                     if not (r.get("lat") or "").strip():
                         continue
                     spd = clean_camera_speed(int(float(r["speed_limit"]))) if (r.get("speed_limit") or "").strip() else -1
-                    hd = int(float(r["heading"])) % 360 if (r.get("heading") or "").strip() else DIR_OMNI
+                    hd = _parse_csv_heading(r.get("heading"))
                     ex_cams.append({"lat": float(r["lat"]), "lon": float(r["lon"]), "speed": spd, "heading": hd})
             print(f"      + Đã nạp {len(ex_cams):,} camera từ {ex_path.name}")
 
@@ -610,6 +624,13 @@ def build_clean_alerts(
         for ec in ex_cams:
             excam_grid.add(ec["lat"], ec["lon"], ec)
 
+        wst2_verified_grid = _SpatialGrid(cell_deg=0.001)
+        for wst in wyn_st2_candidates:
+            if vm4_grid.query(wst["lat"], wst["lon"], RADIUS_CAM_MATCH_WYN_M) or excam_grid.query(
+                wst["lat"], wst["lon"], RADIUS_CAM_MATCH_WYN_M
+            ):
+                wst2_verified_grid.add(wst["lat"], wst["lon"], wst)
+
         # Gộp đèn thô (giữ raw_hd để nhận biết đèn WYN copy từ OSM hd=15; OSM ngoài 20m giữ đường đôi), rồi lọc bỏ đèn ảo/nhiễu
         raw_lights: list[dict] = []
         raw_light_grid = _SpatialGrid(cell_deg=0.001)
@@ -649,17 +670,16 @@ def build_clean_alerts(
         light_filter_stats = Counter()
         wyn_light_count = 0
         osm_lights_added_count = 0
+        cam_suppress_radius_m = 60.0
 
         for lrec in raw_lights:
             la, lo = lrec["lat"], lrec["lon"]
-            has_vm11_50 = bool(vm11_grid.query(la, lo, 50.0))
-            has_vm4_50 = bool(vm4_grid.query(la, lo, 50.0))
-            has_wyn_cam_50 = bool(wcam_grid.query(la, lo, 50.0))
-            has_ex_cam_50 = bool(excam_grid.query(la, lo, 50.0))
-            has_speed_cam_50 = any(wc["speed"] > 0 for _, wc in wcam_grid.query(la, lo, 50.0)) or any(
-                ec["speed"] > 0 for _, ec in excam_grid.query(la, lo, 50.0)
+            has_vm11_cam = bool(vm11_grid.query(la, lo, cam_suppress_radius_m))
+            has_wyn_cam = bool(wcam_grid.query(la, lo, cam_suppress_radius_m)) or bool(
+                wst2_verified_grid.query(la, lo, cam_suppress_radius_m)
             )
-            has_any_cam_50 = has_vm11_50 or has_wyn_cam_50 or has_ex_cam_50
+            has_ex_cam = bool(excam_grid.query(la, lo, cam_suppress_radius_m))
+            has_any_cam = has_vm11_cam or has_wyn_cam or has_ex_cam
             # WYN kind='light' với heading=15 thực chất là điểm OSM (99.1%), chỉ coi là đèn WYN độc lập nếu hd!=15
             is_osm_light = (not lrec["is_wyn"]) or (lrec.get("raw_hd") == 15)
 
@@ -667,33 +687,33 @@ def build_clean_alerts(
             if matches_motorway(la, lo, 15.0):
                 light_filter_stats["dropped_motorway"] += 1
                 continue
-            if matches_bridge(la, lo, 15.0) and (has_any_cam_50 or not snapper.has_junction_near(la, lo, 60.0)):
+            if matches_bridge(la, lo, 15.0) and (has_any_cam or not snapper.has_junction_near(la, lo, 60.0)):
                 light_filter_stats["dropped_bridge"] += 1
                 continue
             # L2: Loại WYN light cũ không còn khớp OSM traffic_signals <= 50m (khi có dữ liệu OSM thật)
             if lrec["is_wyn"] and len(osm_lights) >= 100 and not osm_sig_grid.query(la, lo, 50.0):
                 light_filter_stats["dropped_stale_wyn_not_in_osm"] += 1
                 continue
-            # L3a: Nguyên tắc VietMap > WYN > OSM cho điểm camera vs đèn tín hiệu:
+            # L3a: Nguyên tắc VietMap > WYN > OSM cho điểm camera vs đèn tín hiệu (<= 60m):
             # 1) VietMap là camera (VM11) và WYN cũng là camera -> bỏ qua điểm dữ liệu OSM/OSM-derived
-            if has_vm11_50 and has_wyn_cam_50:
+            if has_vm11_cam and has_wyn_cam:
                 light_filter_stats["dropped_vm_and_wyn_cam_light"] += 1
                 continue
-            # 2) VietMap là camera (VM11), không có camera WYN -> ưu tiên VietMap, bỏ đèn OSM
-            if has_vm11_50 and is_osm_light:
+            # 2) VietMap là camera (VM11) -> ưu tiên VietMap, bỏ đèn OSM
+            if has_vm11_cam and is_osm_light:
                 light_filter_stats["dropped_vm11_cam_osm_light"] += 1
                 continue
-            # 3) VietMap không có điểm dữ liệu tại đó, WYN là camera -> lấy WYN, bỏ đèn OSM
-            if (not has_vm11_50 and not has_vm4_50) and has_wyn_cam_50 and is_osm_light:
+            # 3) WYN xác định là camera (wcam hoặc st=2 kiểm chứng chéo) -> ưu tiên WYN, bỏ đèn OSM (không để VM Type 4 chặn)
+            if has_wyn_cam and is_osm_light:
                 light_filter_stats["dropped_wyn_only_cam_osm_light"] += 1
                 continue
-            # 4) Có camera tốc độ (>0) hoặc camera curated gần đèn OSM -> bỏ đèn OSM
-            if (has_speed_cam_50 or (not lrec["is_wyn"] and has_ex_cam_50)) and is_osm_light:
+            # 4) Camera nền curated (existing_cameras) gần đèn OSM -> bỏ đèn OSM
+            if has_ex_cam and is_osm_light:
                 light_filter_stats["dropped_speed_or_excam_osm_light"] += 1
                 continue
             # L3b: Không nằm gần ngã giao roadsen <= 90m mà lại trùng camera (giữa đoạn) hoặc là đèn đi bộ thuần
             if snapper.has_juncs and not snapper.has_junction_near(la, lo, 90.0):
-                if has_any_cam_50 or is_ped_signal(la, lo, 25.0):
+                if has_any_cam or is_ped_signal(la, lo, 25.0):
                     light_filter_stats["dropped_no_junc_cam_or_ped"] += 1
                     continue
 
@@ -903,7 +923,10 @@ def build_clean_alerts(
             # Chỉ kế thừa tốc độ > 40 km/h (chặn lây tốc độ <= 40 km/h từ nhánh rẽ sang làn chính)
             _, rc_best = matches[0]
             spd = rc_best["speed"] if rc_best["speed"] > 40 else -1
-            near_signal = bool(light_grid.query(p.lat, p.lon, RADIUS_LIGHT_MATCH_M))
+            near_signal = bool(
+                light_grid.query(p.lat, p.lon, RADIUS_LIGHT_MATCH_M)
+                or osm_sig_grid.query(p.lat, p.lon, RADIUS_LIGHT_MATCH_M)
+            )
             if spd > 0:
                 vm_type4_speed_added += 1
                 desc = f"Camera tốc độ {spd} km/h (VM Type 4)"

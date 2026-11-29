@@ -458,22 +458,35 @@ class TestBuildCleanAlertsRules(unittest.TestCase):
             # Điểm 2 (21.12): Không có VM + WYN cam(-1) + WYN light(hd=15)/OSM -> giữ camera WYN, BỎ đèn OSM
             # Điểm 3 (21.14): Không có VM + WYN light(hd=90) (không có WYN cam) + OSM -> lấy WYN, bỏ trùng OSM -> giữ 1 đèn
             # Điểm 4 (21.16): Cả VM và WYN đều không có -> lấy đèn OSM -> giữ 1 đèn
+            # Điểm 5 (21.18): VM Type 4 + WYN cam(-1) + WYN light(hd=15)/OSM -> giữ camera, BỎ đèn OSM (không để Type 4 chặn)
             _write_wyn_csv(wyn_csv, [
                 {"lat": "21.10000", "lon": "105.85000", "kind": "camera", "sign_type": "0", "speed_kmh": "-1", "heading": "0"},
                 {"lat": "21.10005", "lon": "105.85000", "kind": "light", "sign_type": "6", "speed_kmh": "0", "heading": "15"},
                 {"lat": "21.12000", "lon": "105.85000", "kind": "camera", "sign_type": "0", "speed_kmh": "-1", "heading": "0"},
                 {"lat": "21.12005", "lon": "105.85000", "kind": "light", "sign_type": "6", "speed_kmh": "0", "heading": "15"},
                 {"lat": "21.14000", "lon": "105.85000", "kind": "light", "sign_type": "6", "speed_kmh": "0", "heading": "90"},
+                {"lat": "21.18000", "lon": "105.85000", "kind": "camera", "sign_type": "0", "speed_kmh": "-1", "heading": "0"},
+                {"lat": "21.18005", "lon": "105.85000", "kind": "light", "sign_type": "6", "speed_kmh": "0", "heading": "15"},
             ])
             _write_secrect_bin(secrect_bin, [
                 "105.85000,21.10002,11,0,0,0",
+                "105.85000,21.18002,4,0,0,0",
             ])
             _write_osm_gt(osm_gt, [
                 [21.10005, 105.85000],
                 [21.12005, 105.85000],
                 [21.14005, 105.85000],
                 [21.16000, 105.85000],
+                [21.18005, 105.85000],
             ])
+            # Ngã tư cho điểm 5 trong roadsen
+            roadsen_tsv.write_text(
+                roadsen_tsv.read_text(encoding="utf-8")
+                + "51\t0\tP5\t0\t0\t50\t50\t105.85000\t21.17800\t105.85000\t21.18000\n"
+                + "52\t0\tP5\t0\t0\t50\t50\t105.85000\t21.18000\t105.85000\t21.18200\n"
+                + "53\t0\tN5\t0\t0\t50\t50\t105.85000\t21.18000\t105.85200\t21.18000\n",
+                encoding="utf-8",
+            )
 
             build_clean_alerts(
                 wyn_csv=wyn_csv,
@@ -490,12 +503,12 @@ class TestBuildCleanAlertsRules(unittest.TestCase):
             cams = _read_cameras(out_dir / "cameras.bin")
             signs = _read_signs(out_dir / "signs.bin")
             lights = [s for s in signs if s["sign_type"] == 6]
-            self.assertEqual(len(cams), 2)
-            # Chỉ giữ đèn ở điểm 3 (21.14) và điểm 4 (21.16)
+            self.assertEqual(len(cams), 3)
+            # Chỉ giữ đèn ở điểm 3 (21.14) và điểm 4 (21.16); điểm 5 bị camera WYN loại bỏ đèn OSM
             light_lats = sorted(round(l["lat"], 3) for l in lights)
             self.assertEqual(light_lats, [21.14, 21.16])
             self.assertEqual(stats["light_cleanup"]["dropped_vm_and_wyn_cam_light"], 1)
-            self.assertEqual(stats["light_cleanup"]["dropped_wyn_only_cam_osm_light"], 1)
+            self.assertEqual(stats["light_cleanup"]["dropped_wyn_only_cam_osm_light"], 2)
 
     def test_roadsen_snapper_ignores_distant_cross_street_and_snaps_main_road(self):
         with tempfile.TemporaryDirectory() as td:

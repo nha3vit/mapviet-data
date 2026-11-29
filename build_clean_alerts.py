@@ -610,7 +610,7 @@ def build_clean_alerts(
         for ec in ex_cams:
             excam_grid.add(ec["lat"], ec["lon"], ec)
 
-        # Gộp đèn thô (khử hd=15 -> 0xFFFF; OSM ngoài 20m giữ đường đôi), rồi lọc bỏ đèn ảo/nhiễu
+        # Gộp đèn thô (giữ raw_hd để nhận biết đèn WYN copy từ OSM hd=15; OSM ngoài 20m giữ đường đôi), rồi lọc bỏ đèn ảo/nhiễu
         raw_lights: list[dict] = []
         raw_light_grid = _SpatialGrid(cell_deg=0.001)
         for wl in wyn_raw_lights:
@@ -619,7 +619,7 @@ def build_clean_alerts(
                 continue
             fixed_hd = DIR_OMNI if (hd == 15 or hd < 0 or hd >= 360) else hd
             rec = {
-                "lat": la, "lon": lo, "heading": fixed_hd,
+                "lat": la, "lon": lo, "heading": fixed_hd, "raw_hd": hd,
                 "sign_type": 6, "sub_type": 0, "speed": 0, "flags": 0,
                 "source_code": 2, "source_name": "WYN", "desc": "Đèn tín hiệu giao thông",
                 "is_wyn": True,
@@ -636,7 +636,7 @@ def build_clean_alerts(
             ):
                 continue
             rec = {
-                "lat": la, "lon": lo, "heading": fixed_hd,
+                "lat": la, "lon": lo, "heading": fixed_hd, "raw_hd": fixed_hd,
                 "sign_type": 6, "sub_type": 0, "speed": 0, "flags": 0,
                 "source_code": 3, "source_name": "OSM", "desc": "Đèn tín hiệu giao thông",
                 "is_wyn": False,
@@ -652,30 +652,48 @@ def build_clean_alerts(
 
         for lrec in raw_lights:
             la, lo = lrec["lat"], lrec["lon"]
-            has_vm11_45 = bool(vm11_grid.query(la, lo, 45.0))
-            has_speed_cam_45 = any(wc["speed"] > 0 for _, wc in wcam_grid.query(la, lo, 45.0)) or any(
-                ec["speed"] > 0 for _, ec in excam_grid.query(la, lo, 45.0)
+            has_vm11_50 = bool(vm11_grid.query(la, lo, 50.0))
+            has_vm4_50 = bool(vm4_grid.query(la, lo, 50.0))
+            has_wyn_cam_50 = bool(wcam_grid.query(la, lo, 50.0))
+            has_ex_cam_50 = bool(excam_grid.query(la, lo, 50.0))
+            has_speed_cam_50 = any(wc["speed"] > 0 for _, wc in wcam_grid.query(la, lo, 50.0)) or any(
+                ec["speed"] > 0 for _, ec in excam_grid.query(la, lo, 50.0)
             )
-            has_any_cam_45 = has_vm11_45 or bool(wcam_grid.query(la, lo, 45.0)) or bool(excam_grid.query(la, lo, 45.0))
+            has_any_cam_50 = has_vm11_50 or has_wyn_cam_50 or has_ex_cam_50
+            # WYN kind='light' với heading=15 thực chất là điểm OSM (99.1%), chỉ coi là đèn WYN độc lập nếu hd!=15
+            is_osm_light = (not lrec["is_wyn"]) or (lrec.get("raw_hd") == 15)
 
             # L1: Loại đèn ảo nằm trực tiếp trên cao tốc (motorway) hoặc cầu vượt (bridge)
             if matches_motorway(la, lo, 15.0):
                 light_filter_stats["dropped_motorway"] += 1
                 continue
-            if matches_bridge(la, lo, 15.0) and (has_any_cam_45 or not snapper.has_junction_near(la, lo, 60.0)):
+            if matches_bridge(la, lo, 15.0) and (has_any_cam_50 or not snapper.has_junction_near(la, lo, 60.0)):
                 light_filter_stats["dropped_bridge"] += 1
                 continue
             # L2: Loại WYN light cũ không còn khớp OSM traffic_signals <= 50m (khi có dữ liệu OSM thật)
             if lrec["is_wyn"] and len(osm_lights) >= 100 and not osm_sig_grid.query(la, lo, 50.0):
                 light_filter_stats["dropped_stale_wyn_not_in_osm"] += 1
                 continue
-            # L3a: Lấy theo VietMap — nếu chỉ OSM tự chấm đèn tại vị trí VM Type 11 hoặc camera tốc độ (mà WYN không chấm đèn) -> bỏ đèn OSM
-            if not lrec["is_wyn"] and (has_vm11_45 or has_speed_cam_45):
-                light_filter_stats["dropped_osm_near_vm11_or_speedcam"] += 1
+            # L3a: Nguyên tắc VietMap > WYN > OSM cho điểm camera vs đèn tín hiệu:
+            # 1) VietMap là camera (VM11) và WYN cũng là camera -> bỏ qua điểm dữ liệu OSM/OSM-derived
+            if has_vm11_50 and has_wyn_cam_50:
+                light_filter_stats["dropped_vm_and_wyn_cam_light"] += 1
+                continue
+            # 2) VietMap là camera (VM11), không có camera WYN -> ưu tiên VietMap, bỏ đèn OSM
+            if has_vm11_50 and is_osm_light:
+                light_filter_stats["dropped_vm11_cam_osm_light"] += 1
+                continue
+            # 3) VietMap không có điểm dữ liệu tại đó, WYN là camera -> lấy WYN, bỏ đèn OSM
+            if (not has_vm11_50 and not has_vm4_50) and has_wyn_cam_50 and is_osm_light:
+                light_filter_stats["dropped_wyn_only_cam_osm_light"] += 1
+                continue
+            # 4) Có camera tốc độ (>0) hoặc camera curated gần đèn OSM -> bỏ đèn OSM
+            if (has_speed_cam_50 or (not lrec["is_wyn"] and has_ex_cam_50)) and is_osm_light:
+                light_filter_stats["dropped_speed_or_excam_osm_light"] += 1
                 continue
             # L3b: Không nằm gần ngã giao roadsen <= 90m mà lại trùng camera (giữa đoạn) hoặc là đèn đi bộ thuần
             if snapper.has_juncs and not snapper.has_junction_near(la, lo, 90.0):
-                if has_any_cam_45 or is_ped_signal(la, lo, 25.0):
+                if has_any_cam_50 or is_ped_signal(la, lo, 25.0):
                     light_filter_stats["dropped_no_junc_cam_or_ped"] += 1
                     continue
 

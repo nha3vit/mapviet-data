@@ -430,8 +430,72 @@ class TestBuildCleanAlertsRules(unittest.TestCase):
             self.assertAlmostEqual(lights[0]["lat"], 21.03000, places=4)
             self.assertEqual(stats["light_cleanup"]["dropped_motorway"], 1)
             self.assertEqual(stats["light_cleanup"]["dropped_bridge"], 1)
-            self.assertEqual(stats["light_cleanup"]["dropped_no_junc_cam_or_ped"], 2)
-            self.assertEqual(stats["light_cleanup"]["dropped_osm_near_vm11_or_speedcam"], 1)
+            self.assertEqual(stats["light_cleanup"]["dropped_no_junc_cam_or_ped"], 1)
+            self.assertEqual(stats["light_cleanup"]["dropped_wyn_only_cam_osm_light"], 1)
+            self.assertEqual(stats["light_cleanup"]["dropped_vm11_cam_osm_light"], 1)
+
+    def test_camera_precedence_vm_and_wyn_drop_osm_light_keeps_pure_osm_when_neither_present(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            roadsen_tsv = tmp / "roadsen.tsv"
+            # Tạo 4 ngã tư thật (deg=3) cách xa nhau để L3b không loại dựa vào ngã tư
+            roadsen_rows = []
+            for idx, base_lat in enumerate((21.10000, 21.12000, 21.14000, 21.16000), start=1):
+                lo = 105.85000
+                roadsen_rows.append(f"{idx*10+1}\t0\tP{idx}\t0\t0\t50\t50\t{lo}\t{base_lat-0.002}\t{lo}\t{base_lat}")
+                roadsen_rows.append(f"{idx*10+2}\t0\tP{idx}\t0\t0\t50\t50\t{lo}\t{base_lat}\t{lo}\t{base_lat+0.002}")
+                roadsen_rows.append(f"{idx*10+3}\t0\tN{idx}\t0\t0\t50\t50\t{lo}\t{base_lat}\t{lo+0.002}\t{base_lat}")
+            roadsen_tsv.write_text("\n".join(roadsen_rows) + "\n", encoding="utf-8")
+
+            wyn_csv = tmp / "wyn.csv"
+            secrect_bin = tmp / "secrect.bin"
+            osm_gt = tmp / "osm_gt.json"
+            empty_curated = tmp / "curated_empty"
+            empty_curated.mkdir(parents=True, exist_ok=True)
+            out_dir = tmp / "out"
+
+            # Điểm 1 (21.10): VM Type 11 cam + WYN cam + WYN light(hd=15)/OSM -> giữ camera, BỎ đèn OSM
+            # Điểm 2 (21.12): Không có VM + WYN cam(-1) + WYN light(hd=15)/OSM -> giữ camera WYN, BỎ đèn OSM
+            # Điểm 3 (21.14): Không có VM + WYN light(hd=90) (không có WYN cam) + OSM -> lấy WYN, bỏ trùng OSM -> giữ 1 đèn
+            # Điểm 4 (21.16): Cả VM và WYN đều không có -> lấy đèn OSM -> giữ 1 đèn
+            _write_wyn_csv(wyn_csv, [
+                {"lat": "21.10000", "lon": "105.85000", "kind": "camera", "sign_type": "0", "speed_kmh": "-1", "heading": "0"},
+                {"lat": "21.10005", "lon": "105.85000", "kind": "light", "sign_type": "6", "speed_kmh": "0", "heading": "15"},
+                {"lat": "21.12000", "lon": "105.85000", "kind": "camera", "sign_type": "0", "speed_kmh": "-1", "heading": "0"},
+                {"lat": "21.12005", "lon": "105.85000", "kind": "light", "sign_type": "6", "speed_kmh": "0", "heading": "15"},
+                {"lat": "21.14000", "lon": "105.85000", "kind": "light", "sign_type": "6", "speed_kmh": "0", "heading": "90"},
+            ])
+            _write_secrect_bin(secrect_bin, [
+                "105.85000,21.10002,11,0,0,0",
+            ])
+            _write_osm_gt(osm_gt, [
+                [21.10005, 105.85000],
+                [21.12005, 105.85000],
+                [21.14005, 105.85000],
+                [21.16000, 105.85000],
+            ])
+
+            build_clean_alerts(
+                wyn_csv=wyn_csv,
+                secrect_bin=secrect_bin,
+                output_dir=out_dir,
+                version_str="2026.11.29.0001",
+                alerts_only=True,
+                curated_dir=empty_curated,
+                osm_gt_path=osm_gt,
+                sign_output=False,
+                roadsen_tsv_path=roadsen_tsv,
+            )
+            stats = json.loads((out_dir / "stats.json").read_text(encoding="utf-8"))
+            cams = _read_cameras(out_dir / "cameras.bin")
+            signs = _read_signs(out_dir / "signs.bin")
+            lights = [s for s in signs if s["sign_type"] == 6]
+            self.assertEqual(len(cams), 2)
+            # Chỉ giữ đèn ở điểm 3 (21.14) và điểm 4 (21.16)
+            light_lats = sorted(round(l["lat"], 3) for l in lights)
+            self.assertEqual(light_lats, [21.14, 21.16])
+            self.assertEqual(stats["light_cleanup"]["dropped_vm_and_wyn_cam_light"], 1)
+            self.assertEqual(stats["light_cleanup"]["dropped_wyn_only_cam_osm_light"], 1)
 
     def test_roadsen_snapper_ignores_distant_cross_street_and_snaps_main_road(self):
         with tempfile.TemporaryDirectory() as td:
